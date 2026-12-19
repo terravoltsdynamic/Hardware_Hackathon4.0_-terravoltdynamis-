@@ -1,0 +1,832 @@
+#include <Arduino.h>
+#include <math.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include "driver/gpio.h"
+#include "soc/soc_caps.h"
+
+// Guarantees USB-C Serial Monitor output even if "USB CDC On Boot" is Disabled
+#if defined(SOC_USB_SERIAL_JTAG_SUPPORTED) && !ARDUINO_USB_CDC_ON_BOOT
+  #include "HWCDC.h"
+  HWCDC USBMon;
+  #define MON USBMon
+#else
+  #define MON Serial
+#endif
+
+// ===================== 1. DASHBOARD WI-FI & API SETTINGS =====================
+const char *WIFI_SSID      = "Devise";
+const char *WIFI_PASSWORD  = "12345678";
+const char *DEVICE_API_KEY = "Plateform9482Key";
+const char *SERVER_URL     = "https://plateform-dashboard.onrender.com/api/measurements";
+
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const uint16_t      HTTPS_TIMEOUT_MS        = 25000;
+
+// ===================== 2. LOCKED-IN PCB PIN MAPPING (UNCHANGED) =====================
+const uint8_t X_PINS[4] = {7, 0, 6, 1};       // Motor 1 (DRV1 SIG X)
+const uint8_t Y_PINS[4] = {14, 15, 18, 19};   // Motor 2 (DRV2 SIG Y)
+const uint8_t Z_PINS[4] = {20, 21, 23, 22};   // Motor 3 (DRV3 SIG Z)
+
+// Ultrasonic Sensor Pins (TX=16, RX=17)
+const uint8_t US_TRIG_PIN = 16;  // GLYPH C6 TX
+const uint8_t US_ECHO_PIN = 17;  // GLYPH C6 RX
+
+// ===================== 3. MOTION, CALIBRATION & SAFETY LIMITS =====================
+const long  STEPS_PER_REV       = 2048;
+
+const float X_MM_PER_REV        = 40.0f; // Update with measured mm per 1 X rev
+const float Y_MM_PER_REV        = 40.0f; // Update with measured mm per 1 Y rev
+
+const float MAX_X_REVS          = 4.0f;
+const float MAX_Y_REVS          = 4.0f;
+const long  MAX_X_STEPS         = (long)(MAX_X_REVS * STEPS_PER_REV);
+const long  MAX_Y_STEPS         = (long)(MAX_Y_REVS * STEPS_PER_REV);
+
+// Stage 1: Misalignment Mechanism (Motor 3 / DRV3 SIG Z) — DIRECTION INVERTED
+const float Z_REVS              = 1.0f;
+const int   Z_STEP_DELAY_US     = 3500;
+const int   Z_REVERSE_PAUSE_MS  = 500;
+
+// Motor 1 (X-Axis: CW = Down -> Up)
+const int   X_DIR               = 1;
+const int   X_START_DELAY_US    = 4000;
+const int   X_CRUISE_DELAY_US   = 2500;
+const int   X_RAMP_STEPS        = 100;
+
+// Motor 2 (Y-Axis: CCW = Left -> Right onto sheet)
+const int   Y_DIR               = 1;
+const float Y_THICKNESS_REVS    = 1.0f;
+const int   Y_START_DELAY_US    = 3800;
+const int   Y_CRUISE_DELAY_US   = 2200;
+const int   Y_RAMP_STEPS        = 100;
+
+// Stage 3: Boundary & Corner Scan Tuning
+const long  SCAN_STEP_X         = 128;
+const long  SCAN_STEP_Y         = 128;
+const long  EDGE_INSET_STEPS    = 256;
+const int   EDGE_CONFIRM_COUNT  = 2;
+const int   MAX_MISSED_PINGS    = 3;
+const int   SCAN_SETTLE_MS      = 80;
+const int   STAGE_PAUSE_MS      = 500;
+
+// Ultrasonic Reliability Settings
+const int           US_MAX_ATTEMPTS = 12;
+const int           US_TARGET_VALID = 5;
+const int           US_PING_GAP_MS  = 65;
+const unsigned long US_TIMEOUT_US   = 35000;
+const float         US_MIN_CM       = 2.0f;
+const float         US_MAX_CM       = 100.0f;
+const float         MIN_THICK_CM    = 0.15f;
+
+// 2-Phase Full-Step Sequence
+const uint8_t FULL_STEP[4][4] = {
+  {1, 1, 0, 0},
+  {0, 1, 1, 0},
+  {0, 0, 1, 1},
+  {1, 0, 0, 1}
+};
+
+// ===================== 4. RUNTIME STATE & RESULTS =====================
+int  idxX = 0;
+int  idxY = 0;
+long posX = 0;
+long posY = 0;
+int  sheetCounter = 0;
+
+struct InspectionReport {
+  int   sheetNumber;
+  bool  validThickness;
+  bool  validBoundary;
+  float d0Cm;
+  float d1Cm;
+  float edgeThresholdCm;
+  float thicknessMm;
+  long  xStartSteps;
+  long  xEndSteps;
+  long  yStartSteps;
+  long  yEndSteps;
+  float breadthMm;
+  float lengthMm;
+};
+
+InspectionReport lastReport = {};
+
+// ===================== 5. SERIAL & PIN HELPERS =====================
+void logLine(const char* msg) {
+  MON.println(msg);
+  MON.flush();
+}
+
+void initPinsMaxDrive(const uint8_t pins[4]) {
+  for (int i = 0; i < 4; i++) {
+    gpio_num_t g = (gpio_num_t)pins[i];
+    gpio_reset_pin(g);
+    pinMode(pins[i], OUTPUT);
+    gpio_set_drive_capability(g, GPIO_DRIVE_CAP_3);
+    digitalWrite(pins[i], LOW);
+  }
+}
+
+void releasePins(const uint8_t pins[4]) {
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(pins[i], LOW);
+  }
+}
+
+void releaseAllMotors() {
+  releasePins(X_PINS);
+  releasePins(Y_PINS);
+  releasePins(Z_PINS);
+}
+
+void turnWifiOff() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+}
+
+void testMotor3Leds() {
+  releaseAllMotors();
+  logLine("\n[LED CHECK] Watching Motor 3 (DRV3 SIG Z) LEDs one by one...");
+  for (int i = 0; i < 4; i++) {
+    releasePins(Z_PINS);
+    digitalWrite(Z_PINS[i], HIGH);
+    MON.printf("  Coil %d (GPIO %d) HIGH\n", i + 1, Z_PINS[i]);
+    MON.flush();
+    delay(500);
+  }
+  releasePins(Z_PINS);
+  logLine("[LED CHECK] Done. All 4 red LEDs must light up equally.");
+}
+
+// ===================== 6. WI-FI & DASHBOARD UPLOAD (ONLY AFTER MOTORS STOP) =====================
+bool connectToWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return true;
+  }
+
+  releaseAllMotors();
+  MON.print("[WIFI] Turning Wi-Fi ON and connecting to ");
+  MON.print(WIFI_SSID);
+  MON.flush();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  unsigned long startMs = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startMs < WIFI_CONNECT_TIMEOUT_MS)) {
+    delay(500);
+    MON.print(".");
+    MON.flush();
+    yield();
+  }
+
+  MON.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    MON.print("[WIFI] Connected. IP address: ");
+    MON.println(WiFi.localIP());
+    MON.flush();
+    return true;
+  }
+
+  logLine("[WIFI] Connection timed out.");
+  turnWifiOff();
+  return false;
+}
+
+bool postInspectionToDashboard() {
+  if (!lastReport.validThickness) {
+    logLine("[DASHBOARD] Upload skipped: no valid measurement to send.");
+    return false;
+  }
+
+  releaseAllMotors();
+
+  if (!connectToWiFi()) {
+    logLine("[DASHBOARD] Upload skipped: Wi-Fi not connected.");
+    return false;
+  }
+
+  float safeThickness = isfinite(lastReport.thicknessMm) ? lastReport.thicknessMm : 0.0f;
+  float safeLength    = isfinite(lastReport.lengthMm)    ? lastReport.lengthMm    : 0.0f;
+  float safeBreadth   = isfinite(lastReport.breadthMm)   ? lastReport.breadthMm   : 0.0f;
+
+  char json[192];
+  snprintf(json, sizeof(json),
+           "{\"sheetNumber\":%d,\"measuredThicknessMm\":%.2f,\"lengthMm\":%.1f,\"breadthMm\":%.1f}",
+           lastReport.sheetNumber, safeThickness, safeLength, safeBreadth);
+
+  MON.print("[DASHBOARD] Sending payload: ");
+  MON.println(json);
+  MON.flush();
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient https;
+  https.setTimeout(HTTPS_TIMEOUT_MS);
+  if (!https.begin(client, SERVER_URL)) {
+    logLine("[DASHBOARD] HTTPS request setup failed.");
+    turnWifiOff();
+    return false;
+  }
+
+  https.addHeader("Content-Type", "application/json");
+  https.addHeader("X-Device-Key", DEVICE_API_KEY);
+
+  const int statusCode = https.POST(json);
+  MON.print("[DASHBOARD] HTTP status code: ");
+  MON.println(statusCode);
+  MON.print("[DASHBOARD] Server response: ");
+
+  bool success = false;
+  if (statusCode > 0) {
+    MON.println(https.getString());
+    success = (statusCode >= 200 && statusCode < 300);
+  } else {
+    MON.println(https.errorToString(statusCode));
+  }
+  MON.flush();
+
+  https.end();
+
+  turnWifiOff();
+  logLine("[WIFI] Turned OFF until next upload.");
+  return success;
+}
+
+// ===================== 7. ROBUST ULTRASONIC FUNCTIONS =====================
+void initUltrasonic() {
+  gpio_reset_pin((gpio_num_t)US_TRIG_PIN);
+  gpio_reset_pin((gpio_num_t)US_ECHO_PIN);
+  pinMode(US_TRIG_PIN, OUTPUT);
+  pinMode(US_ECHO_PIN, INPUT);
+  digitalWrite(US_TRIG_PIN, LOW);
+}
+
+float readSinglePingCm() {
+  digitalWrite(US_TRIG_PIN, LOW);
+  delayMicroseconds(4);
+  digitalWrite(US_TRIG_PIN, HIGH);
+  delayMicroseconds(12);
+  digitalWrite(US_TRIG_PIN, LOW);
+
+  unsigned long durationUs = pulseIn(US_ECHO_PIN, HIGH, US_TIMEOUT_US);
+  if (durationUs == 0) {
+    return -1.0f;
+  }
+
+  float cm = (durationUs * 0.0343f) / 2.0f;
+  if (cm < US_MIN_CM || cm > US_MAX_CM) {
+    return -1.0f;
+  }
+  return cm;
+}
+
+float measureDistanceRobustCm(int targetValid = US_TARGET_VALID, int maxAttempts = US_MAX_ATTEMPTS) {
+  releaseAllMotors();
+  float readings[16];
+  if (targetValid > 16) targetValid = 16;
+
+  int validCount = 0;
+  for (int attempt = 0; attempt < maxAttempts && validCount < targetValid; attempt++) {
+    float d = readSinglePingCm();
+    if (d > 0.0f) {
+      readings[validCount++] = d;
+    }
+    delay(US_PING_GAP_MS);
+    yield();
+  }
+
+  if (validCount == 0) {
+    return -1.0f;
+  }
+
+  for (int i = 1; i < validCount; i++) {
+    float key = readings[i];
+    int j = i - 1;
+    while (j >= 0 && readings[j] > key) {
+      readings[j + 1] = readings[j];
+      j--;
+    }
+    readings[j + 1] = key;
+  }
+
+  return readings[validCount / 2];
+}
+
+// ===================== 8. MOTOR STEPPING PRIMITIVES =====================
+int getRampDelayUs(long step, long totalSteps, int startUs, int cruiseUs, int rampSteps) {
+  if (cruiseUs >= startUs) return cruiseUs;
+  long dist = (step < totalSteps - 1 - step) ? step : (totalSteps - 1 - step);
+  if (dist >= rampSteps) return cruiseUs;
+  return startUs - ((long)(startUs - cruiseUs) * dist) / rampSteps;
+}
+
+void stepRampedAxis(const uint8_t pins[4], int &stepIdx, long steps,
+                    int startUs, int cruiseUs, int rampSteps, bool releaseAfter) {
+  if (steps == 0) return;
+  int dir = (steps >= 0) ? 1 : -1;
+  long count = labs(steps);
+
+  for (long s = 0; s < count; s++) {
+    stepIdx = (stepIdx + dir + 4) & 3;
+    for (int i = 0; i < 4; i++) {
+      digitalWrite(pins[i], FULL_STEP[stepIdx][i]);
+    }
+    delayMicroseconds(getRampDelayUs(s, count, startUs, cruiseUs, rampSteps));
+    if ((s & 15) == 0) yield();
+  }
+
+  if (releaseAfter) {
+    releasePins(pins);
+  }
+}
+
+void moveX_CW(long steps) {
+  if (steps <= 0) return;
+  stepRampedAxis(X_PINS, idxX, +steps * X_DIR, X_START_DELAY_US, X_CRUISE_DELAY_US, X_RAMP_STEPS, true);
+  posX += steps;
+}
+
+void moveX_CCW(long steps) {
+  if (steps <= 0) return;
+  stepRampedAxis(X_PINS, idxX, -steps * X_DIR, X_START_DELAY_US, X_CRUISE_DELAY_US, X_RAMP_STEPS, true);
+  posX -= steps;
+}
+
+void moveY_CCW(long steps) {
+  if (steps <= 0) return;
+  stepRampedAxis(Y_PINS, idxY, -steps * Y_DIR, Y_START_DELAY_US, Y_CRUISE_DELAY_US, Y_RAMP_STEPS, true);
+  posY += steps;
+}
+
+void moveY_CW(long steps) {
+  if (steps <= 0) return;
+  stepRampedAxis(Y_PINS, idxY, +steps * Y_DIR, Y_START_DELAY_US, Y_CRUISE_DELAY_US, Y_RAMP_STEPS, true);
+  posY -= steps;
+}
+
+void returnToIdle() {
+  MON.printf("[RETURN] Homing from (X=%ld, Y=%ld) back to IDLE (0, 0)...\n", posX, posY);
+  MON.flush();
+
+  if (posY > 0)      moveY_CW(posY);
+  else if (posY < 0) moveY_CCW(-posY);
+
+  if (posX > 0)      moveX_CCW(posX);
+  else if (posX < 0) moveX_CW(-posX);
+
+  releaseAllMotors();
+  logLine("[DONE] Returned to IDLE position (X=0, Y=0).");
+}
+
+// ===================== 9. STAGE 1: MISALIGNMENT (MOTOR 3 / Z) — INVERTED DIRECTION =====================
+void moveMotor3Forward(long steps) {
+  for (long s = 0; s < steps; s++) {
+    int phase = 3 - (s & 3);  // Reversed from previous code (3 -> 2 -> 1 -> 0)
+    for (int i = 0; i < 4; i++) {
+      digitalWrite(Z_PINS[i], FULL_STEP[phase][i]);
+    }
+    delayMicroseconds(Z_STEP_DELAY_US);
+    if ((s & 31) == 0) yield();
+  }
+  releasePins(Z_PINS);
+}
+
+void moveMotor3Backward(long steps) {
+  for (long s = 0; s < steps; s++) {
+    int phase = s & 3;  // Reversed from previous code (0 -> 1 -> 2 -> 3)
+    for (int i = 0; i < 4; i++) {
+      digitalWrite(Z_PINS[i], FULL_STEP[phase][i]);
+    }
+    delayMicroseconds(Z_STEP_DELAY_US);
+    if ((s & 31) == 0) yield();
+  }
+  releasePins(Z_PINS);
+}
+
+void runStage1_Misalignment() {
+  logLine("\n--- STAGE 1: MISALIGNMENT MECHANISM (MOTOR 3 / Z) ---");
+  releaseAllMotors();
+  long steps = lround(Z_REVS * STEPS_PER_REV);
+
+  moveMotor3Forward(steps);
+  logLine("[DONE] Misalignment forward (1 rev) complete.");
+
+  delay(Z_REVERSE_PAUSE_MS);
+
+  moveMotor3Backward(steps);
+  logLine("[DONE] Misalignment backward (1 rev) complete.");
+  logLine("[DONE] STAGE 1 COMPLETE.");
+}
+
+// ===================== 10. STAGE 2: THICKNESS MEASUREMENT (Y-AXIS) =====================
+bool runStage2_Thickness() {
+  logLine("\n--- STAGE 2: THICKNESS MEASUREMENT (Y-AXIS START) ---");
+  sheetCounter++;
+  lastReport = {};
+  lastReport.sheetNumber = sheetCounter;
+
+  delay(150);
+  float d0 = measureDistanceRobustCm(5, 14);
+  if (d0 < 0.0f) {
+    logLine("[ERROR] Reading 1 (D0 at idle) FAILED — no ultrasonic echo.");
+    return false;
+  }
+  lastReport.d0Cm = d0;
+  MON.printf("[DONE] Reading 1 (D0 - Empty Bed): %.2f cm (%.1f mm)\n", d0, d0 * 10.0f);
+  MON.flush();
+
+  long oneRevSteps = lround(Y_THICKNESS_REVS * STEPS_PER_REV);
+  moveY_CCW(oneRevSteps);
+  logLine("[DONE] Y-Axis moved 1 rotation ANTICLOCKWISE onto sheet.");
+
+  delay(250);
+  float d1 = measureDistanceRobustCm(5, 14);
+  if (d1 < 0.0f) {
+    logLine("[ERROR] Reading 2 (D1 on sheet) FAILED — no ultrasonic echo.");
+    return false;
+  }
+  lastReport.d1Cm = d1;
+  MON.printf("[DONE] Reading 2 (D1 - On Sheet) : %.2f cm (%.1f mm)\n", d1, d1 * 10.0f);
+
+  float diffCm = d0 - d1;
+  lastReport.thicknessMm     = diffCm * 10.0f;
+  lastReport.edgeThresholdCm = (d0 + d1) * 0.5f;
+  lastReport.validThickness  = true;
+
+  MON.printf("[DONE] Calculated Thickness (D0 - D1): %.2f mm (%.2f cm)\n",
+             lastReport.thicknessMm, diffCm);
+  MON.printf("[INFO] Auto Edge Threshold set to    : %.2f cm (<= threshold = ON SHEET)\n",
+             lastReport.edgeThresholdCm);
+  MON.flush();
+
+  if (diffCm < MIN_THICK_CM) {
+    MON.printf("[WARN] Height drop (%.2f mm) is too small for HC-SR04 boundary tracking.\n",
+               lastReport.thicknessMm);
+    logLine("[WARN] Raise the sheet on a 5-10 mm spacer/frame for reliable edge detection.");
+    return false;
+  }
+
+  logLine("[DONE] STAGE 2 COMPLETE (Sensor remains on sheet for Stage 3).");
+  return true;
+}
+
+// ===================== 11. STAGE 3: BOUNDARY & CORNER TRACING =====================
+bool isOnSheet(float distCm) {
+  return (distCm > 0.0f) && (distCm <= lastReport.edgeThresholdCm);
+}
+
+float readScanPointCm() {
+  delay(SCAN_SETTLE_MS);
+  float d = measureDistanceRobustCm(3, 10);
+  if (d < 0.0f) {
+    delay(120);
+    d = measureDistanceRobustCm(3, 10);
+  }
+  return d;
+}
+
+bool runStage3_BoundaryTrace() {
+  logLine("\n--- STAGE 3: AUTOMATIC CORNER FINDING & BOUNDARY TRACING ---");
+
+  // 3A. Find Left Edge (Y_start)
+  logLine("[3A] Pinpointing Left Edge (Y_start)...");
+  int offCount = 0;
+  int missCount = 0;
+  long yStart = 0;
+
+  while (posY >= SCAN_STEP_Y) {
+    moveY_CW(SCAN_STEP_Y);
+    float d = readScanPointCm();
+
+    if (d < 0.0f) {
+      missCount++;
+      MON.printf("  Y=%ld -> MISSED PING (%d/%d)\n", posY, missCount, MAX_MISSED_PINGS);
+      MON.flush();
+      if (missCount >= MAX_MISSED_PINGS) {
+        logLine("[ERROR] Too many missed pings while finding Left Edge.");
+        return false;
+      }
+      continue;
+    }
+    missCount = 0;
+
+    bool on = isOnSheet(d);
+    MON.printf("  Y=%ld -> %.2f cm (%s)\n", posY, d, on ? "ON SHEET" : "OFF SHEET");
+    MON.flush();
+
+    if (!on) {
+      offCount++;
+      if (offCount >= EDGE_CONFIRM_COUNT) {
+        yStart = posY + (EDGE_CONFIRM_COUNT * SCAN_STEP_Y);
+        break;
+      }
+    } else {
+      offCount = 0;
+    }
+  }
+
+  long yTraceLine = yStart + EDGE_INSET_STEPS;
+  if (yTraceLine > MAX_Y_STEPS) yTraceLine = MAX_Y_STEPS;
+  if (yTraceLine > posY) {
+    moveY_CCW(yTraceLine - posY);
+  }
+  lastReport.yStartSteps = yStart;
+  MON.printf("[DONE] Left Edge found at Y_start = %ld steps (tracing X along Y = %ld).\n",
+             yStart, posY);
+  MON.flush();
+
+  // 3B. Confirm Bottom Edge (Corner 1)
+  logLine("[3B] Confirming Bottom Edge (X_start / Corner 1)...");
+  long xStart = posX;
+  float checkD = readScanPointCm();
+
+  if (!isOnSheet(checkD)) {
+    int onCount = 0;
+    missCount = 0;
+    bool foundBottom = false;
+
+    while (posX + SCAN_STEP_X <= MAX_X_STEPS) {
+      moveX_CW(SCAN_STEP_X);
+      float d = readScanPointCm();
+      if (d < 0.0f) {
+        missCount++;
+        if (missCount >= MAX_MISSED_PINGS) break;
+        continue;
+      }
+      missCount = 0;
+
+      bool on = isOnSheet(d);
+      MON.printf("  X=%ld -> %.2f cm (%s)\n", posX, d, on ? "ON SHEET" : "OFF SHEET");
+      MON.flush();
+
+      if (on) {
+        onCount++;
+        if (onCount >= EDGE_CONFIRM_COUNT) {
+          xStart = posX - ((EDGE_CONFIRM_COUNT - 1) * SCAN_STEP_X);
+          foundBottom = true;
+          break;
+        }
+      } else {
+        onCount = 0;
+      }
+    }
+
+    if (!foundBottom) {
+      logLine("[ERROR] Could not locate sheet bottom edge along X-axis.");
+      return false;
+    }
+  }
+
+  lastReport.xStartSteps = xStart;
+  MON.printf("[DONE] CORNER 1 (Bottom-Left) locked at (X=%ld, Y=%ld).\n", xStart, yStart);
+  MON.flush();
+
+  // 3C. Trace Breadth: X-Axis CW (Down -> Up to Corner 2)
+  logLine("[3C] Tracing BREADTH (X-Axis CW: Down -> Up to Top-Left Corner)...");
+  offCount = 0;
+  missCount = 0;
+  long xEnd = posX;
+  bool foundTopEdge = false;
+
+  while (posX + SCAN_STEP_X <= MAX_X_STEPS) {
+    moveX_CW(SCAN_STEP_X);
+    float d = readScanPointCm();
+
+    if (d < 0.0f) {
+      missCount++;
+      MON.printf("  X=%ld -> MISSED PING (%d/%d)\n", posX, missCount, MAX_MISSED_PINGS);
+      MON.flush();
+      if (missCount >= MAX_MISSED_PINGS) {
+        logLine("[WARN] Stopping X scan early due to repeated ultrasonic timeouts.");
+        xEnd = posX;
+        break;
+      }
+      continue;
+    }
+    missCount = 0;
+
+    bool on = isOnSheet(d);
+    MON.printf("  X=%ld -> %.2f cm (%s)\n", posX, d, on ? "ON SHEET" : "OFF SHEET");
+    MON.flush();
+
+    if (!on) {
+      offCount++;
+      if (offCount >= EDGE_CONFIRM_COUNT) {
+        xEnd = posX - (EDGE_CONFIRM_COUNT * SCAN_STEP_X);
+        foundTopEdge = true;
+        break;
+      }
+    } else {
+      offCount = 0;
+    }
+  }
+
+  if (!foundTopEdge && missCount < MAX_MISSED_PINGS) {
+    xEnd = posX;
+    logLine("[WARN] Reached MAX_X_REVS limit before detecting Top Edge.");
+  }
+
+  lastReport.xEndSteps = (xEnd > xStart) ? xEnd : xStart;
+  long breadthSteps = lastReport.xEndSteps - lastReport.xStartSteps;
+  lastReport.breadthMm = ((float)breadthSteps / (float)STEPS_PER_REV) * X_MM_PER_REV;
+
+  MON.printf("[DONE] CORNER 2 (Top-Left) found at (X=%ld, Y=%ld).\n", lastReport.xEndSteps, yStart);
+  MON.printf("[DONE] Breadth = %ld steps (%.2f revs | %.1f mm)\n",
+             breadthSteps, (float)breadthSteps / STEPS_PER_REV, lastReport.breadthMm);
+
+  long xTraceLine = lastReport.xEndSteps - EDGE_INSET_STEPS;
+  if (xTraceLine < xStart) xTraceLine = xStart;
+  if (posX > xTraceLine) {
+    moveX_CCW(posX - xTraceLine);
+  }
+  MON.printf("[INFO] Positioned inside Corner 2 at X = %ld steps for Length trace.\n", posX);
+  MON.flush();
+
+  // 3D. Trace Length: Y-Axis CCW (Left -> Right to Corner 3)
+  logLine("[3D] Tracing LENGTH (Y-Axis CCW: Left -> Right to Top-Right Corner)...");
+  offCount = 0;
+  missCount = 0;
+  long yEnd = posY;
+  bool foundRightEdge = false;
+
+  while (posY + SCAN_STEP_Y <= MAX_Y_STEPS) {
+    moveY_CCW(SCAN_STEP_Y);
+    float d = readScanPointCm();
+
+    if (d < 0.0f) {
+      missCount++;
+      MON.printf("  Y=%ld -> MISSED PING (%d/%d)\n", posY, missCount, MAX_MISSED_PINGS);
+      MON.flush();
+      if (missCount >= MAX_MISSED_PINGS) {
+        logLine("[WARN] Stopping Y scan early due to repeated ultrasonic timeouts.");
+        yEnd = posY;
+        break;
+      }
+      continue;
+    }
+    missCount = 0;
+
+    bool on = isOnSheet(d);
+    MON.printf("  Y=%ld -> %.2f cm (%s)\n", posY, d, on ? "ON SHEET" : "OFF SHEET");
+    MON.flush();
+
+    if (!on) {
+      offCount++;
+      if (offCount >= EDGE_CONFIRM_COUNT) {
+        yEnd = posY - (EDGE_CONFIRM_COUNT * SCAN_STEP_Y);
+        foundRightEdge = true;
+        break;
+      }
+    } else {
+      offCount = 0;
+    }
+  }
+
+  if (!foundRightEdge && missCount < MAX_MISSED_PINGS) {
+    yEnd = posY;
+    logLine("[WARN] Reached MAX_Y_REVS limit before detecting Right Edge.");
+  }
+
+  lastReport.yEndSteps = (yEnd > yStart) ? yEnd : yStart;
+  long lengthSteps = lastReport.yEndSteps - lastReport.yStartSteps;
+  lastReport.lengthMm = ((float)lengthSteps / (float)STEPS_PER_REV) * Y_MM_PER_REV;
+  lastReport.validBoundary = true;
+
+  MON.printf("[DONE] CORNER 3 (Top-Right) found at (X=%ld, Y=%ld).\n",
+             lastReport.xEndSteps, lastReport.yEndSteps);
+  MON.printf("[DONE] Length  = %ld steps (%.2f revs | %.1f mm)\n",
+             lengthSteps, (float)lengthSteps / STEPS_PER_REV, lastReport.lengthMm);
+  logLine("[DONE] STAGE 3 COMPLETE.");
+  return true;
+}
+
+// ===================== 12. FINAL SUMMARY REPORT =====================
+void printInspectionReport() {
+  MON.println("\n================ SHEET INSPECTION REPORT ================");
+  MON.printf("  SHEET #    : %d\n", lastReport.sheetNumber);
+  if (!lastReport.validThickness) {
+    MON.println("  STATUS     : FAILED (Ultrasonic thickness check failed)");
+  } else {
+    MON.printf("  D0 (Empty) : %.2f cm (%.1f mm)\n", lastReport.d0Cm, lastReport.d0Cm * 10.0f);
+    MON.printf("  D1 (Sheet) : %.2f cm (%.1f mm)\n", lastReport.d1Cm, lastReport.d1Cm * 10.0f);
+    MON.printf("  THICKNESS  : %.2f mm (%.2f cm)\n", lastReport.thicknessMm, lastReport.thicknessMm / 10.0f);
+  }
+
+  if (lastReport.validBoundary) {
+    long bSteps = lastReport.xEndSteps - lastReport.xStartSteps;
+    long lSteps = lastReport.yEndSteps - lastReport.yStartSteps;
+    float areaCm2 = (lastReport.breadthMm / 10.0f) * (lastReport.lengthMm / 10.0f);
+
+    MON.println("  -------------------------------------------------------");
+    MON.printf("  Corner 1 (Bottom-Left): X=%ld, Y=%ld steps\n", lastReport.xStartSteps, lastReport.yStartSteps);
+    MON.printf("  Corner 2 (Top-Left)   : X=%ld, Y=%ld steps\n", lastReport.xEndSteps, lastReport.yStartSteps);
+    MON.printf("  Corner 3 (Top-Right)  : X=%ld, Y=%ld steps\n", lastReport.xEndSteps, lastReport.yEndSteps);
+    MON.println("  -------------------------------------------------------");
+    MON.printf("  BREADTH (X): %.1f mm (%.2f cm | %.2f revs)\n",
+               lastReport.breadthMm, lastReport.breadthMm / 10.0f, (float)bSteps / STEPS_PER_REV);
+    MON.printf("  LENGTH  (Y): %.1f mm (%.2f cm | %.2f revs)\n",
+               lastReport.lengthMm, lastReport.lengthMm / 10.0f, (float)lSteps / STEPS_PER_REV);
+    MON.printf("  AREA       : %.2f cm^2\n", areaCm2);
+  } else {
+    MON.println("  BOUNDARY   : Skipped or aborted (see stage logs above)");
+  }
+  MON.println("=========================================================");
+  MON.println("Commands: r=full run | z=misalignment | t=thickness | p=post | u=sensor | l=Z LED check | s=report");
+  MON.flush();
+}
+
+// ===================== 13. FULL OPERATION SEQUENCE =====================
+void runFullInspection() {
+  turnWifiOff();
+  logLine("\n================ FULL INSPECTION STARTED ================");
+
+  // Stage 1: Misalignment Mechanism (Motor 3 / Z)
+  runStage1_Misalignment();
+  delay(STAGE_PAUSE_MS);
+
+  // Stage 2: Thickness Measurement (D0 -> Y 1 rev CCW -> D1)
+  bool okThickness = runStage2_Thickness();
+
+  // Stage 3: Boundary & Corner Tracing
+  if (okThickness) {
+    delay(STAGE_PAUSE_MS);
+    runStage3_BoundaryTrace();
+  }
+
+  // Always return both axes smoothly back to IDLE (0, 0)
+  delay(300);
+  returnToIdle();
+
+  printInspectionReport();
+
+  // Stage 4: Turn Wi-Fi ON only now (all motors OFF), POST data, then turn Wi-Fi OFF
+  if (lastReport.validThickness) {
+    postInspectionToDashboard();
+  }
+}
+
+void setup() {
+  MON.begin(115200);
+  unsigned long t0 = millis();
+  while (!MON && (millis() - t0 < 3000)) {
+    delay(10);
+  }
+
+  turnWifiOff();
+
+  initPinsMaxDrive(X_PINS);
+  initPinsMaxDrive(Y_PINS);
+  initPinsMaxDrive(Z_PINS);
+  initUltrasonic();
+
+  logLine("\n[BOOT] GLYPH C6 Automated Sheet Inspection System Ready (Wi-Fi OFF during motion).");
+  runFullInspection();
+}
+
+void loop() {
+  if (!MON.available()) return;
+
+  char cmd = tolower(MON.read());
+  switch (cmd) {
+    case 'r':
+      runFullInspection();
+      break;
+    case 'z':
+      turnWifiOff();
+      runStage1_Misalignment();
+      break;
+    case 't':
+      turnWifiOff();
+      runStage2_Thickness();
+      returnToIdle();
+      printInspectionReport();
+      postInspectionToDashboard();
+      break;
+    case 'p':
+      postInspectionToDashboard();
+      break;
+    case 'l':
+      testMotor3Leds();
+      break;
+    case 's':
+      printInspectionReport();
+      break;
+    case 'u': {
+      float d = measureDistanceRobustCm(5, 14);
+      if (d < 0.0f) {
+        MON.printf("[ULTRASONIC] NO ECHO (ECHO GPIO %d = %s)\n",
+                   US_ECHO_PIN, digitalRead(US_ECHO_PIN) ? "HIGH" : "LOW");
+      } else {
+        MON.printf("[ULTRASONIC] Stable Median: %.2f cm (%.1f mm)\n", d, d * 10.0f);
+      }
+      MON.flush();
+      break;
+    }
+    default:
+      break;
+  }
+}
