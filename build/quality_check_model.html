@@ -1,0 +1,1643 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>2-Axis Quality Check Model — 3D Interactive Simulator</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: rgba(15, 23, 38, 0.92);
+    --card: rgba(24, 36, 56, 0.85);
+    --border: rgba(96, 130, 170, 0.25);
+    --text: #e6eef8;
+    --muted: #8fa6c2;
+    --accent: #38bdf8;
+    --gold: #eab308;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  #app { display: flex; width: 100%; height: 100%; position: relative; }
+  #viewport-wrap {
+    flex: 1; position: relative; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #131e33 0%, #090e18 100%);
+  }
+  #three-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  #three-canvas:active { cursor: grabbing; }
+
+  /* Floating Top-Left HUD */
+  .top-hud {
+    position: absolute; top: 14px; left: 14px; z-index: 10;
+    display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    max-width: 440px;
+  }
+  .title-badge {
+    background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(10px); border-radius: 10px; padding: 10px 14px;
+    pointer-events: auto; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+  }
+  .title-badge h1 {
+    font-size: 15px; font-weight: 700; letter-spacing: 0.3px; color: #f8fafc;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .title-badge p { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .pill {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    text-transform: uppercase; letter-spacing: 0.6px;
+    background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.35);
+  }
+  .status-bar {
+    background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(10px); border-radius: 10px; padding: 9px 12px;
+    pointer-events: auto; display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  }
+  .status-line {
+    display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 12.5px;
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+    background: var(--accent); box-shadow: 0 0 8px var(--accent);
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+  .lock-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .lock-chip {
+    font-size: 10.5px; font-weight: 600; padding: 3px 8px; border-radius: 6px;
+    background: rgba(15,23,42,0.75); border: 1px solid var(--border);
+    display: flex; align-items: center; gap: 5px; color: var(--muted);
+  }
+  .lock-chip.active {
+    color: #bbf7d0; border-color: rgba(34,197,94,0.55); background: rgba(22,101,52,0.35);
+  }
+  .lock-chip.calc {
+    color: #fde68a; border-color: rgba(245,158,11,0.55); background: rgba(146,64,14,0.35);
+  }
+  .lock-chip.locked {
+    color: #fca5a5; border-color: rgba(239,68,68,0.35); background: rgba(127,29,29,0.22);
+  }
+  .lock-chip .led { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  /* Camera Presets Bar */
+  .cam-bar {
+    position: absolute; bottom: 14px; left: 14px; z-index: 10;
+    display: flex; gap: 6px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(10px); border-radius: 10px; padding: 6px;
+  }
+  .cam-btn {
+    background: rgba(30, 44, 68, 0.7); color: var(--text);
+    border: 1px solid rgba(110, 145, 185, 0.25); border-radius: 7px;
+    padding: 6px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .cam-btn:hover { background: rgba(56, 189, 248, 0.2); border-color: var(--accent); }
+  .cam-btn.active { background: rgba(56, 189, 248, 0.28); border-color: var(--accent); color: #fff; }
+
+  /* 3D Labels Overlay */
+  #labels-layer {
+    position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 5;
+  }
+  .label-3d {
+    position: absolute; transform: translate(-50%, -100%);
+    background: rgba(10, 17, 30, 0.86); color: #e2e8f0;
+    border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 6px;
+    padding: 3px 7px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+  }
+  .label-3d::after {
+    content: ''; position: absolute; left: 50%; bottom: -5px; transform: translateX(-50%);
+    border-left: 5px solid transparent; border-right: 5px solid transparent;
+    border-top: 5px solid rgba(56, 189, 248, 0.55);
+  }
+
+  /* Sidebar */
+  #sidebar {
+    width: 360px; max-width: 42vw; height: 100%;
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow-y: auto; z-index: 15;
+    padding: 14px; gap: 12px;
+    scrollbar-width: thin; scrollbar-color: #334a6b transparent;
+  }
+  #sidebar.collapsed { display: none; }
+  .toggle-sidebar-btn {
+    position: absolute; top: 14px; right: 14px; z-index: 20;
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    backdrop-filter: blur(8px);
+  }
+  .toggle-sidebar-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  .section {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 12px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .section-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.8px; color: var(--accent);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .btn {
+    padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: rgba(34, 52, 80, 0.85); color: #f8fafc;
+    font-weight: 600; font-size: 12px; cursor: pointer; transition: all 0.15s;
+  }
+  .btn:hover { background: rgba(56, 189, 248, 0.25); border-color: var(--accent); }
+  .btn.primary { background: #0284c7; border-color: #38bdf8; }
+  .btn.primary:hover { background: #0369a1; }
+
+  .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+  .metric {
+    background: rgba(11, 17, 29, 0.72); border: 1px solid rgba(96, 130, 170, 0.18);
+    border-radius: 7px; padding: 7px 9px;
+  }
+  .metric span { display: block; font-size: 10.5px; color: var(--muted); }
+  .metric b {
+    display: block; font-size: 15px; font-weight: 700; margin-top: 2px;
+    font-variant-numeric: tabular-nums; color: #f1f5f9;
+  }
+  .metric b.ok { color: var(--ok); }
+  .metric b.bad { color: var(--bad); }
+  .metric b.warn { color: var(--warn); }
+
+  .verdict-box {
+    border-radius: 8px; padding: 8px 10px; font-size: 11.5px; font-weight: 600;
+    background: rgba(15, 23, 42, 0.75); border: 1px solid var(--border); color: var(--muted);
+    line-height: 1.4;
+  }
+  .verdict-box.pass { background: rgba(22, 101, 52, 0.3); border-color: rgba(34,197,94,0.55); color: #bbf7d0; }
+  .verdict-box.reject { background: rgba(127, 29, 29, 0.35); border-color: rgba(239,68,68,0.6); color: #fecaca; }
+  .verdict-box.warn { background: rgba(146, 64, 14, 0.35); border-color: rgba(245,158,11,0.6); color: #fde68a; }
+
+  .ctrl-item { display: flex; flex-direction: column; gap: 3px; }
+  .ctrl-head { display: flex; justify-content: space-between; font-size: 11.5px; color: #cbd5e1; }
+  .ctrl-head b { color: var(--accent); font-variant-numeric: tabular-nums; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; height: 18px; }
+  select {
+    width: 100%; padding: 6px 8px; border-radius: 6px;
+    background: #0f1829; color: #f1f5f9; border: 1px solid var(--border);
+    font-size: 12px; cursor: pointer;
+  }
+  .check-row {
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1; cursor: pointer;
+  }
+  .check-row input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+
+  canvas.mini-canvas {
+    width: 100%; border-radius: 7px; background: #0b1220;
+    border: 1px solid rgba(96, 130, 170, 0.22); display: block;
+  }
+
+  .hint-bar {
+    position: absolute; bottom: 14px; right: 14px; z-index: 9;
+    background: rgba(11, 17, 29, 0.72); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 10px; font-size: 11px; color: var(--muted);
+    pointer-events: none;
+  }
+
+  @media (max-width: 900px) {
+    #app { flex-direction: column; }
+    #viewport-wrap { height: 55%; }
+    #sidebar { width: 100%; max-width: 100%; height: 45%; border-left: none; border-top: 1px solid var(--border); }
+    .hint-bar { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="viewport-wrap">
+    <canvas id="three-canvas"></canvas>
+    <div id="labels-layer"></div>
+
+    <div class="top-hud">
+      <div class="title-badge">
+        <h1>2-Axis Quality Check Model <span class="pill">Non-Simultaneous X → Y</span></h1>
+        <p>2 Rear Support Mounts • Forward Stationary Brown Acrylic Base • Dual-Rack Auto-Align • Single Ultrasonic Sensor on Y-Axis</p>
+      </div>
+      <div class="status-bar">
+        <div class="status-line">
+          <span class="dot" id="status-dot"></span>
+          <span id="status-text">Initializing quality inspection sequence...</span>
+        </div>
+        <div class="lock-row">
+          <span class="lock-chip locked" id="chip-x"><span class="led"></span>X-Axis: LOCKED</span>
+          <span class="lock-chip locked" id="chip-y"><span class="led"></span>Y-Axis: LOCKED</span>
+          <span class="lock-chip locked" id="chip-align"><span class="led"></span>Align Mech: IDLE</span>
+          <span class="lock-chip" id="chip-us"><span class="led"></span>Ultrasonic: READY</span>
+        </div>
+      </div>
+    </div>
+
+    <button class="toggle-sidebar-btn" id="btn-toggle-sidebar">Hide Panel</button>
+
+    <div class="cam-bar">
+      <button class="cam-btn active" data-cam="iso">3/4 Isometric</button>
+      <button class="cam-btn" data-cam="top">Top View</button>
+      <button class="cam-btn" data-cam="side">Side Profile</button>
+      <button class="cam-btn" data-cam="align">Alignment Mech Close-Up</button>
+      <button class="cam-btn" data-cam="sensor">Sensor Close-Up</button>
+    </div>
+
+    <div class="hint-bar">Drag: Orbit • Right-Drag: Pan • Scroll: Zoom</div>
+  </div>
+
+  <aside id="sidebar">
+    <!-- Controls -->
+    <div class="section">
+      <div class="section-title">Cycle Control <span id="step-counter" style="color:#94a3b8">Step 0/5</span></div>
+      <div class="btn-row">
+        <button class="btn primary" id="btn-play">Pause Auto-Scan</button>
+        <button class="btn" id="btn-restart">Restart Cycle</button>
+      </div>
+      <div class="verdict-box" id="verdict-box">Running automated sheet alignment & 5-point ultrasonic thickness inspection...</div>
+    </div>
+
+    <!-- Telemetry -->
+    <div class="section">
+      <div class="section-title">Live Telemetry</div>
+      <div class="metrics-grid">
+        <div class="metric"><span>Avg Thickness</span><b id="val-thick">–</b></div>
+        <div class="metric"><span>Variation (Max-Min)</span><b id="val-var">–</b></div>
+        <div class="metric"><span>Sheet Skew</span><b id="val-skew">7.0°</b></div>
+        <div class="metric"><span>Bed Ref / Live Dist</span><b id="val-dist">50.0 / 50.0 mm</b></div>
+        <div class="metric"><span>X Carriage Pos</span><b id="val-x">0.0 mm</b></div>
+        <div class="metric"><span>Y Rack Extension</span><b id="val-y">0.0 mm</b></div>
+      </div>
+    </div>
+
+    <!-- Synchronized 2D Visuals -->
+    <div class="section">
+      <div class="section-title">2D Thickness Heatmap & Scan Path</div>
+      <canvas id="canvas-heatmap" class="mini-canvas" width="320" height="190"></canvas>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Under-Bed Dual-Rack Auto-Align <span id="val-gap" style="color:#e2e8f0">270 mm</span></div>
+      <canvas id="canvas-mech" class="mini-canvas" width="320" height="145"></canvas>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Ultrasonic Height Profile Trace</div>
+      <canvas id="canvas-trace" class="mini-canvas" width="320" height="105"></canvas>
+    </div>
+
+    <!-- Parameters -->
+    <div class="section">
+      <div class="section-title">Specimen & Sensor Parameters</div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Ultrasonic Sensor Model</span></div>
+        <select id="sel-sensor">
+          <option value="0.07" selected>Industrial Analog Ultrasonic (±0.07 mm)</option>
+          <option value="3.0">HC-SR04 Standard Module (±3.0 mm)</option>
+        </select>
+      </div>
+      <label class="check-row"><input type="checkbox" id="chk-align" checked> Enable Automatic Alignment Plates</label>
+      <label class="check-row"><input type="checkbox" id="chk-labels" checked> Show 3D Component Labels</label>
+
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Sheet Thickness</span><b id="lbl-thick">3.0 mm</b></div>
+        <input type="range" id="rng-thick" min="1.0" max="5.0" step="0.5" value="3.0">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Initial Placement Skew</span><b id="lbl-skew">7.0°</b></div>
+        <input type="range" id="rng-skew" min="-10" max="10" step="0.5" value="7.0">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Localized Warp Bump</span><b id="lbl-warp">0.08 mm</b></div>
+        <input type="range" id="rng-warp" min="0" max="0.60" step="0.02" value="0.08">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Sheet Width</span><b id="lbl-width">180 mm</b></div>
+        <input type="range" id="rng-width" min="150" max="200" step="5" value="180">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Simulation Speed</span><b id="lbl-speed">1.5×</b></div>
+        <input type="range" id="rng-speed" min="0.5" max="4.0" step="0.25" value="1.5">
+      </div>
+    </div>
+
+    <!-- Manual Jog -->
+    <div class="section">
+      <div class="section-title">Manual Axis Jog <span style="color:#94a3b8;font-size:10px">(Pauses Auto)</span></div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Manual X-Axis</span><b id="lbl-jog-x">0 mm</b></div>
+        <input type="range" id="jog-x" min="-125" max="125" step="1" value="0">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Manual Y-Axis (To & Fro)</span><b id="lbl-jog-y">0 mm</b></div>
+        <input type="range" id="jog-y" min="-85" max="85" step="1" value="0">
+      </div>
+      <div class="ctrl-item">
+        <div class="ctrl-head"><span>Alignment Plate Gap</span><b id="lbl-jog-gap">270 mm</b></div>
+        <input type="range" id="jog-gap" min="150" max="270" step="1" value="270">
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Three.js with reliable fallback CDN -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"
+        onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js';s.onload=initApp;document.head.appendChild(s);"></script>
+
+<script>
+function initApp() {
+  if (window.__appInitialized) return;
+  if (typeof THREE === 'undefined') {
+    document.getElementById('status-text').textContent = 'Error: Three.js failed to load. Please check your internet connection.';
+    return;
+  }
+  window.__appInitialized = true;
+
+  // =========================================================================
+  // 1. SELF-CONTAINED ORBIT / PAN / ZOOM CAMERA CONTROLLER
+  // =========================================================================
+  class SimpleOrbit {
+    constructor(camera, dom) {
+      this.camera = camera;
+      this.dom = dom;
+      this.target = new THREE.Vector3(0, 1.3, 0.2);
+      this.spherical = new THREE.Spherical(16.5, 1.05, -0.58);
+      this.goalTarget = this.target.clone();
+      this.goalSpherical = this.spherical.clone();
+      this.lerping = false;
+      this.dragging = false;
+      this.mode = 'rotate';
+      this.prev = { x: 0, y: 0 };
+
+      dom.addEventListener('contextmenu', e => e.preventDefault());
+      dom.addEventListener('pointerdown', e => {
+        this.dragging = true;
+        this.lerping = false;
+        this.mode = (e.button === 2 || e.shiftKey) ? 'pan' : 'rotate';
+        this.prev = { x: e.clientX, y: e.clientY };
+        dom.setPointerCapture(e.pointerId);
+      });
+      dom.addEventListener('pointermove', e => {
+        if (!this.dragging) return;
+        const dx = e.clientX - this.prev.x;
+        const dy = e.clientY - this.prev.y;
+        this.prev = { x: e.clientX, y: e.clientY };
+        if (this.mode === 'rotate') {
+          this.spherical.theta -= dx * 0.0065;
+          this.spherical.phi = Math.max(0.08, Math.min(Math.PI / 2 - 0.04, this.spherical.phi - dy * 0.0065));
+        } else {
+          const scale = this.spherical.radius * 0.0014;
+          const forward = new THREE.Vector3().subVectors(this.target, this.camera.position).setY(0).normalize();
+          const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+          this.target.addScaledVector(right, -dx * scale);
+          this.target.addScaledVector(forward, dy * scale);
+        }
+        this.apply();
+      });
+      dom.addEventListener('pointerup', e => {
+        this.dragging = false;
+        try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
+      });
+      dom.addEventListener('wheel', e => {
+        e.preventDefault();
+        this.lerping = false;
+        this.spherical.radius = Math.max(4.5, Math.min(34, this.spherical.radius * (1 + e.deltaY * 0.001)));
+        this.apply();
+      }, { passive: false });
+      this.apply();
+    }
+    flyTo(radius, phi, theta, tx, ty, tz) {
+      this.goalSpherical.set(radius, phi, theta);
+      this.goalTarget.set(tx, ty, tz);
+      this.lerping = true;
+    }
+    update(dt) {
+      if (!this.lerping) return;
+      const k = Math.min(1, dt * 6.5);
+      this.spherical.radius += (this.goalSpherical.radius - this.spherical.radius) * k;
+      this.spherical.phi += (this.goalSpherical.phi - this.spherical.phi) * k;
+      let dTheta = this.goalSpherical.theta - this.spherical.theta;
+      while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+      while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+      this.spherical.theta += dTheta * k;
+      this.target.lerp(this.goalTarget, k);
+      this.apply();
+      if (
+        Math.abs(this.goalSpherical.radius - this.spherical.radius) < 0.02 &&
+        Math.abs(this.goalSpherical.phi - this.spherical.phi) < 0.005 &&
+        Math.abs(dTheta) < 0.005 &&
+        this.target.distanceTo(this.goalTarget) < 0.02
+      ) {
+        this.lerping = false;
+      }
+    }
+    apply() {
+      const offset = new THREE.Vector3().setFromSpherical(this.spherical);
+      this.camera.position.copy(this.target).add(offset);
+      this.camera.lookAt(this.target);
+    }
+  }
+
+  // =========================================================================
+  // 2. THREE.JS SCENE & LIGHTING SETUP
+  // =========================================================================
+  const wrap = document.getElementById('viewport-wrap');
+  const canvas = document.getElementById('three-canvas');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.12;
+
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x0b101b, 0.018);
+
+  const camera = new THREE.PerspectiveCamera(42, wrap.clientWidth / wrap.clientHeight, 0.1, 120);
+  const orbit = new SimpleOrbit(camera, canvas);
+
+  // Lights
+  const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.85);
+  scene.add(hemi);
+
+  const dirLight = new THREE.DirectionalLight(0xffffff, 1.15);
+  dirLight.position.set(10, 18, 12);
+  dirLight.castShadow = true;
+  dirLight.shadow.mapSize.set(2048, 2048);
+  dirLight.shadow.camera.near = 2;
+  dirLight.shadow.camera.far = 45;
+  dirLight.shadow.camera.left = -12;
+  dirLight.shadow.camera.right = 12;
+  dirLight.shadow.camera.top = 12;
+  dirLight.shadow.camera.bottom = -12;
+  dirLight.shadow.bias = -0.0005;
+  scene.add(dirLight);
+
+  const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
+  rimLight.position.set(-12, 8, -10);
+  scene.add(rimLight);
+
+  // CAD Engineering Grid Floor
+  const grid = new THREE.GridHelper(46, 46, 0x1e334f, 0x132033);
+  grid.position.y = -0.02;
+  scene.add(grid);
+
+  // =========================================================================
+  // 3. MATERIALS & GEOMETRY HELPERS
+  // =========================================================================
+  const matBase      = new THREE.MeshStandardMaterial({ color: 0x355069, metalness: 0.35, roughness: 0.52 });
+  const matBaseRail  = new THREE.MeshStandardMaterial({ color: 0x4b6b88, metalness: 0.42, roughness: 0.42 });
+  const matDarkFrame = new THREE.MeshStandardMaterial({ color: 0x1d2b3a, metalness: 0.45, roughness: 0.48 });
+  const matGantryCap = new THREE.MeshStandardMaterial({ color: 0x2b3e52, metalness: 0.45, roughness: 0.4 });
+  const matSteelRack = new THREE.MeshStandardMaterial({ color: 0x8fa3b5, metalness: 0.72, roughness: 0.3 });
+  const matPinionX   = new THREE.MeshStandardMaterial({ color: 0x3f88a8, metalness: 0.55, roughness: 0.32 });
+  const matGoldRack  = new THREE.MeshStandardMaterial({ color: 0xc9962c, metalness: 0.62, roughness: 0.32 });
+  const matPinionY   = new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.58, roughness: 0.3 });
+  const matAlignBar  = new THREE.MeshStandardMaterial({ color: 0x223345, metalness: 0.52, roughness: 0.42 });
+  const matAlignRack = new THREE.MeshStandardMaterial({ color: 0x5c85a6, metalness: 0.65, roughness: 0.35 });
+  const matAlignGear = new THREE.MeshStandardMaterial({ color: 0xe67e22, metalness: 0.5, roughness: 0.35 });
+  const matAcrylic   = new THREE.MeshPhysicalMaterial({
+    color: 0xb87020, metalness: 0.05, roughness: 0.14,
+    transparent: true, opacity: 0.58, clearcoat: 0.9, clearcoatRoughness: 0.12
+  });
+  const matAcrylicEdge = new THREE.LineBasicMaterial({ color: 0xe39b38, transparent: true, opacity: 0.85 });
+  const matMetalSheet = new THREE.MeshStandardMaterial({ color: 0xaab7c4, metalness: 0.76, roughness: 0.28 });
+  const matPCB       = new THREE.MeshStandardMaterial({ color: 0x2563eb, metalness: 0.25, roughness: 0.45 });
+  const matSilver    = new THREE.MeshStandardMaterial({ color: 0xdbe4ee, metalness: 0.85, roughness: 0.2 });
+  const matSlot      = new THREE.MeshStandardMaterial({ color: 0x090e17, roughness: 0.9 });
+
+  const matLedGreen  = new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22c55e, emissiveIntensity: 1.5 });
+  const matLedRed    = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 1.1 });
+  const matLedAmber  = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 1.4 });
+  const matLedOff    = new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x000000 });
+
+  function createGearMesh(radius, thickness, teeth, mat) {
+    const group = new THREE.Group();
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.82, radius * 0.82, thickness, 24), mat);
+    core.rotation.x = Math.PI / 2;
+    core.castShadow = true;
+    group.add(core);
+
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.28, radius * 0.28, thickness * 1.25, 16), matDarkFrame);
+    hub.rotation.x = Math.PI / 2;
+    group.add(hub);
+
+    const toothGeo = new THREE.BoxGeometry(radius * 0.24, radius * 0.34, thickness * 0.92);
+    for (let i = 0; i < teeth; i++) {
+      const a = (i / teeth) * Math.PI * 2;
+      const t = new THREE.Mesh(toothGeo, mat);
+      t.position.set(Math.cos(a) * radius * 0.9, Math.sin(a) * radius * 0.9, 0);
+      t.rotation.z = a - Math.PI / 2;
+      t.castShadow = true;
+      group.add(t);
+    }
+    return group;
+  }
+
+  // =========================================================================
+  // 4. SPATIAL COORDINATES & SCALE (1 Three.js unit = 25 mm)
+  // =========================================================================
+  // Gantry & 2 side support mounts strictly at REAR: Z_GANTRY = -3.6
+  // Stationary brown acrylic bed & alignment mechanism shifted FORWARD: Z_BED = +1.1
+  const SCALE = 1 / 25; // 25 mm per 1 unit
+  const Z_GANTRY = -3.6;
+  const Z_BED    =  1.1;
+  const BED_W    = 11.4; // 285 mm wide
+  const BED_D    =  6.8; // 170 mm deep (from Z = -2.3 to Z = +4.5 — completely clear of rear posts at Z = -3.6!)
+  const BED_Y    =  0.76;
+  const BED_THK  =  0.22;
+  const BED_TOP  = BED_Y + BED_THK / 2; // 0.87
+  const GANTRY_Y =  5.45;
+
+  // =========================================================================
+  // 5. BUILD STATIONARY WORKBENCH BASE + 2 REAR SUPPORT MOUNTS
+  // =========================================================================
+  const root = new THREE.Group();
+  scene.add(root);
+
+  // Main stationary chassis plate (extends from rear support mounts Z=-4.6 to front edge Z=+5.1)
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(14.4, 0.36, 9.7), matBase);
+  chassis.position.set(0, 0.18, 0.25);
+  chassis.receiveShadow = true;
+  chassis.castShadow = true;
+  root.add(chassis);
+
+  // Decorative front and rear raised chassis lips
+  const frontLip = new THREE.Mesh(new THREE.BoxGeometry(14.4, 0.34, 0.34), matBaseRail);
+  frontLip.position.set(0, 0.52, 4.93);
+  frontLip.castShadow = true;
+  frontLip.receiveShadow = true;
+  root.add(frontLip);
+
+  const rearLip = new THREE.Mesh(new THREE.BoxGeometry(14.4, 0.28, 0.34), matBaseRail);
+  rearLip.position.set(0, 0.48, -4.43);
+  root.add(rearLip);
+
+  // Side chassis trims
+  for (const sx of [-7.03, 7.03]) {
+    const sideLip = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.22, 9.7), matBaseRail);
+    sideLip.position.set(sx, 0.46, 0.25);
+    root.add(sideLip);
+  }
+
+  // STRICTLY TWO (2) SIDE SUPPORT MOUNTS AT REAR (Z = -3.6)
+  const POST_X = 6.2;
+  for (const side of [-1, 1]) {
+    const x = side * POST_X;
+    // Foot flange
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.28, 1.55), matDarkFrame);
+    foot.position.set(x, 0.50, Z_GANTRY);
+    foot.castShadow = true;
+    root.add(foot);
+
+    // Rear stabilizing gusset
+    const gusset = new THREE.Mesh(new THREE.BoxGeometry(0.45, 1.15, 0.45), matGantryCap);
+    gusset.position.set(x, 1.15, Z_GANTRY + 0.58);
+    gusset.castShadow = true;
+    root.add(gusset);
+
+    // Main vertical column
+    const col = new THREE.Mesh(new THREE.BoxGeometry(0.86, 5.15, 0.86), matDarkFrame);
+    col.position.set(x, 3.15, Z_GANTRY);
+    col.castShadow = true;
+    col.receiveShadow = true;
+    root.add(col);
+
+    // Top mount cap
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.32, 1.18), matGantryCap);
+    cap.position.set(x, 5.82, Z_GANTRY);
+    cap.castShadow = true;
+    root.add(cap);
+  }
+
+  // X-Axis Horizontal Gantry Beam spanning between the 2 rear mounts
+  const gantryBeam = new THREE.Mesh(new THREE.BoxGeometry(POST_X * 2 - 0.6, 0.52, 0.62), matDarkFrame);
+  gantryBeam.position.set(0, GANTRY_Y, Z_GANTRY);
+  gantryBeam.castShadow = true;
+  root.add(gantryBeam);
+
+  // X-Axis Linear Guide Rail (front & rear steel strip)
+  const xGuideRail = new THREE.Mesh(new THREE.BoxGeometry(POST_X * 2 - 0.8, 0.12, 0.72), matSteelRack);
+  xGuideRail.position.set(0, GANTRY_Y - 0.14, Z_GANTRY);
+  root.add(xGuideRail);
+
+  // X-Axis Toothed Rack on top of gantry beam
+  const xRackGroup = new THREE.Group();
+  const xRackBase = new THREE.Mesh(new THREE.BoxGeometry(11.4, 0.14, 0.34), matSteelRack);
+  xRackBase.position.set(0, GANTRY_Y + 0.32, Z_GANTRY);
+  xRackGroup.add(xRackBase);
+
+  const xToothGeo = new THREE.BoxGeometry(0.11, 0.14, 0.32);
+  for (let tx = -5.55; tx <= 5.55; tx += 0.24) {
+    const tooth = new THREE.Mesh(xToothGeo, matSteelRack);
+    tooth.position.set(tx, GANTRY_Y + 0.44, Z_GANTRY);
+    tooth.castShadow = true;
+    xRackGroup.add(tooth);
+  }
+  root.add(xRackGroup);
+
+  // =========================================================================
+  // 6. STATIONARY FORWARD BROWN ACRYLIC BED & UNDER-BED ALIGNMENT MECHANISM
+  // =========================================================================
+  const bedGroup = new THREE.Group();
+  bedGroup.position.set(0, 0, Z_BED);
+  root.add(bedGroup);
+
+  // Raised support pedestals under corners of brown acrylic sheet (leaves clear cavity for dual-rack alignment mech)
+  for (const sx of [-5.2, 5.2]) {
+    for (const sz of [-2.9, 2.9]) {
+      const stand = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.32, 0.65), matDarkFrame);
+      stand.position.set(sx, 0.50, sz);
+      bedGroup.add(stand);
+    }
+  }
+
+  // Glossy Translucent Brown Acrylic Sheet (STATIONARY!)
+  const acrylicMesh = new THREE.Mesh(new THREE.BoxGeometry(BED_W, BED_THK, BED_D), matAcrylic);
+  acrylicMesh.position.set(0, BED_Y, 0);
+  acrylicMesh.receiveShadow = true;
+  bedGroup.add(acrylicMesh);
+
+  // Crisp glowing amber outline on the brown acrylic edges
+  const acrylicEdges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(BED_W, BED_THK, BED_D)), matAcrylicEdge);
+  acrylicEdges.position.copy(acrylicMesh.position);
+  bedGroup.add(acrylicEdges);
+
+  // Two recessed guide slots on the acrylic sheet where the alignment sticks slide
+  for (const sz of [-2.15, 2.15]) {
+    const slot = new THREE.Mesh(new THREE.BoxGeometry(BED_W - 0.8, 0.04, 0.20), matSlot);
+    slot.position.set(0, BED_TOP + 0.002, sz);
+    bedGroup.add(slot);
+  }
+
+  // --- UNDER-BED AUTOMATIC ALIGNMENT MECHANISM (1 Central Pinion + 2 Opposing Racks + 2 Plates) ---
+  const alignMechGroup = new THREE.Group();
+  bedGroup.add(alignMechGroup);
+
+  // Central alignment stepper motor mounted on chassis under center of acrylic bed
+  const alignMotor = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.28, 24), matDarkFrame);
+  alignMotor.position.set(0, 0.42, 0);
+  alignMechGroup.add(alignMotor);
+
+  const alignLed = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 12), matLedOff);
+  alignLed.position.set(0, 0.62, 0.72);
+  alignMechGroup.add(alignLed);
+
+  // Central Pinion Gear (rotates around Y axis)
+  const alignPinion = createGearMesh(0.54, 0.18, 14, matAlignGear);
+  alignPinion.rotation.x = Math.PI / 2; // lie flat horizontally in XZ plane
+  alignPinion.position.set(0, 0.52, 0);
+  alignMechGroup.add(alignPinion);
+
+  // Left Alignment Rack + Left Alignment Stick/Plate (meshes on -Z side of central pinion)
+  const leftAlignAsm = new THREE.Group();
+  const leftRackBar = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.14, 0.24), matAlignRack);
+  leftRackBar.position.set(2.9, 0.52, -0.68);
+  leftAlignAsm.add(leftRackBar);
+  for (let i = 0; i < 20; i++) {
+    const t = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.13, 0.14), matAlignRack);
+    t.position.set(0.35 + i * 0.26, 0.52, -0.52);
+    leftAlignAsm.add(t);
+  }
+  // Vertical bracket rising through slots + Left Alignment Stick (bar above acrylic bed)
+  const leftStick = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.42, 5.4), matAlignBar);
+  leftStick.position.set(-0.14, BED_TOP + 0.22, 0);
+  leftStick.castShadow = true;
+  leftAlignAsm.add(leftStick);
+  // Subtle steel contact face strip
+  const leftFace = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.36, 5.36), matSteelRack);
+  leftFace.position.set(0.01, BED_TOP + 0.22, 0);
+  leftAlignAsm.add(leftFace);
+  // Two vertical risers connecting rack to stick through the slots
+  for (const sz of [-2.15, 2.15]) {
+    const riser = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.45, 0.16), matAlignBar);
+    riser.position.set(-0.14, 0.72, sz);
+    leftAlignAsm.add(riser);
+  }
+  const leftCrossBar = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 4.45), matAlignRack);
+  leftCrossBar.position.set(-0.14, 0.52, 0);
+  leftAlignAsm.add(leftCrossBar);
+  alignMechGroup.add(leftAlignAsm);
+
+  // Right Alignment Rack + Right Alignment Stick/Plate (meshes on +Z side of central pinion)
+  const rightAlignAsm = new THREE.Group();
+  const rightRackBar = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.14, 0.24), matAlignRack);
+  rightRackBar.position.set(-2.9, 0.52, 0.68);
+  rightAlignAsm.add(rightRackBar);
+  for (let i = 0; i < 20; i++) {
+    const t = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.13, 0.14), matAlignRack);
+    t.position.set(-0.35 - i * 0.26, 0.52, 0.52);
+    rightAlignAsm.add(t);
+  }
+  const rightStick = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.42, 5.4), matAlignBar);
+  rightStick.position.set(0.14, BED_TOP + 0.22, 0);
+  rightStick.castShadow = true;
+  rightAlignAsm.add(rightStick);
+  const rightFace = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.36, 5.36), matSteelRack);
+  rightFace.position.set(-0.01, BED_TOP + 0.22, 0);
+  rightAlignAsm.add(rightFace);
+  for (const sz of [-2.15, 2.15]) {
+    const riser = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.45, 0.16), matAlignBar);
+    riser.position.set(0.14, 0.72, sz);
+    rightAlignAsm.add(riser);
+  }
+  const rightCrossBar = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 4.45), matAlignRack);
+  rightCrossBar.position.set(0.14, 0.52, 0);
+  rightAlignAsm.add(rightCrossBar);
+  alignMechGroup.add(rightAlignAsm);
+
+  // --- METAL SHEET SPECIMEN (On top of the forward brown acrylic bed) ---
+  const sheetGroup = new THREE.Group();
+  bedGroup.add(sheetGroup);
+
+  const sheetMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), matMetalSheet);
+  sheetMesh.castShadow = true;
+  sheetMesh.receiveShadow = true;
+  sheetGroup.add(sheetMesh);
+
+  // Subtle pink/rose ring marking localized warp bump on the metal sheet (matching screenshot aesthetic)
+  const warpRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.36, 0.52, 32),
+    new THREE.MeshBasicMaterial({ color: 0xe87996, side: THREE.DoubleSide, transparent: true, opacity: 0.72 })
+  );
+  warpRing.rotation.x = -Math.PI / 2;
+  sheetGroup.add(warpRing);
+
+  // =========================================================================
+  // 7. X-AXIS CARRIAGE (NO SENSOR) + ATTACHED SMALLER Y-AXIS RACK & SINGLE SENSOR
+  // =========================================================================
+  const xCarriage = new THREE.Group();
+  xCarriage.position.set(0, GANTRY_Y, Z_GANTRY);
+  root.add(xCarriage);
+
+  // Main X-axis carriage housing block
+  const xHousing = new THREE.Mesh(new THREE.BoxGeometry(1.55, 1.15, 1.25), matDarkFrame);
+  xHousing.castShadow = true;
+  xCarriage.add(xHousing);
+
+  // X-Axis Pinion Gear on top meshing with X rack
+  const xPinion = createGearMesh(0.46, 0.28, 14, matPinionX);
+  xPinion.position.set(0, 0.78, 0.08);
+  xCarriage.add(xPinion);
+
+  // X-Axis Stepper Motor behind X pinion
+  const xMotor = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.82, 0.72), matGantryCap);
+  xMotor.position.set(0, 0.80, -0.48);
+  xMotor.castShadow = true;
+  xCarriage.add(xMotor);
+
+  const xLed = new THREE.Mesh(new THREE.SphereGeometry(0.10, 12, 12), matLedRed);
+  xLed.position.set(0.28, 1.26, -0.48);
+  xCarriage.add(xLed);
+
+  // --- ATTACHED SMALLER Y-AXIS DRIVE HOUSING (Suspended under X-carriage) ---
+  const yDriveBox = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.78, 1.22), matDarkFrame);
+  yDriveBox.position.set(0, -0.96, 0.25);
+  yDriveBox.castShadow = true;
+  xCarriage.add(yDriveBox);
+
+  // Y-Axis Pinion Gear (rotates around X axis to drive Y rack to & fro along Z)
+  const yPinion = createGearMesh(0.32, 0.22, 12, matPinionY);
+  yPinion.rotation.y = Math.PI / 2;
+  yPinion.position.set(0.56, -0.96, 0.35);
+  xCarriage.add(yPinion);
+
+  // Y-Axis Stepper Motor (small NEMA / 28BYJ style side mount)
+  const yMotor = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.42, 20), matGantryCap);
+  yMotor.rotation.z = Math.PI / 2;
+  yMotor.position.set(-0.68, -0.96, 0.35);
+  yMotor.castShadow = true;
+  xCarriage.add(yMotor);
+
+  const yLed = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 12), matLedRed);
+  yLed.position.set(-0.68, -0.58, 0.35);
+  xCarriage.add(yLed);
+
+  // --- MOVING SMALLER Y-AXIS RACK (Slides to & fro along Z, carrying the SINGLE Ultrasonic Sensor) ---
+  // Calibrated forward reach: Y_RACK_LEN = 8.4 units.
+  // When ySlide = 0, sensor tip sits at Z = Z_BED (1.1), i.e., local z = 4.7 from Z_GANTRY (-3.6).
+  // Travel range: ySlide in [-3.4, +3.4] moves sensor from Z = -2.3 (rear bare bed) to Z = +4.5 (front of bed)!
+  const Y_RACK_LEN = 8.4;
+  const yRackGroup = new THREE.Group();
+  yRackGroup.position.set(0, -1.25, 0);
+  xCarriage.add(yRackGroup);
+
+  // Gold/amber Y-axis toothed rack bar extending forward to local z = +4.7
+  const SENSOR_TIP_LOCAL_Z = 4.7;
+  const yRackBar = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.20, Y_RACK_LEN), matGoldRack);
+  yRackBar.position.set(0, 0, SENSOR_TIP_LOCAL_Z - Y_RACK_LEN / 2);
+  yRackBar.castShadow = true;
+  yRackGroup.add(yRackBar);
+
+  const yToothGeo = new THREE.BoxGeometry(0.28, 0.11, 0.10);
+  for (let tz = SENSOR_TIP_LOCAL_Z - Y_RACK_LEN + 0.15; tz <= SENSOR_TIP_LOCAL_Z - 0.35; tz += 0.22) {
+    const t = new THREE.Mesh(yToothGeo, matGoldRack);
+    t.position.set(0, 0.14, tz);
+    yRackGroup.add(t);
+  }
+
+  // --- SINGLE ULTRASONIC SENSOR (HC-SR04) AT THE FRONT TIP OF Y-AXIS RACK ---
+  const sensorMount = new THREE.Group();
+  sensorMount.position.set(0, -0.14, SENSOR_TIP_LOCAL_Z);
+  yRackGroup.add(sensorMount);
+
+  // Sensor mounting bracket
+  const sensorBracket = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.24, 0.44), matDarkFrame);
+  sensorBracket.position.set(0, 0.10, -0.05);
+  sensorMount.add(sensorBracket);
+
+  // Blue HC-SR04 PCB
+  const pcb = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.08, 0.46), matPCB);
+  pcb.position.set(0, -0.04, 0);
+  pcb.castShadow = true;
+  sensorMount.add(pcb);
+
+  // Twin cylindrical silver transducers (Trig & Echo) pointing downward
+  for (const tx of [-0.24, 0.24]) {
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.22, 20), matSilver);
+    cyl.position.set(tx, -0.18, 0);
+    cyl.castShadow = true;
+    sensorMount.add(cyl);
+
+    const meshCap = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.02, 16), matDarkFrame);
+    meshCap.position.set(tx, -0.295, 0);
+    sensorMount.add(meshCap);
+  }
+
+  // Animated Translucent Cyan Ultrasonic Cone Beam
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8, transparent: true, opacity: 0.22,
+    side: THREE.DoubleSide, depthWrite: false
+  });
+  const beamCone = new THREE.Mesh(new THREE.ConeGeometry(0.55, 1, 24, 1, true), beamMat);
+  beamCone.position.set(0, -0.8, 0);
+  sensorMount.add(beamCone);
+
+  // Animated Pulse Wave Ring traveling down the beam
+  const pulseRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.18, 0.25, 24),
+    new THREE.MeshBasicMaterial({ color: 0x7dd3fc, side: THREE.DoubleSide, transparent: true, opacity: 0.75 })
+  );
+  pulseRing.rotation.x = -Math.PI / 2;
+  sensorMount.add(pulseRing);
+
+  // Glowing Cyan Target Spot on the bed/sheet directly under sensor
+  const targetDot = new THREE.Mesh(
+    new THREE.CircleGeometry(0.20, 24),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78 })
+  );
+  targetDot.rotation.x = -Math.PI / 2;
+  root.add(targetDot);
+
+  // =========================================================================
+  // 8. 3D COMPONENT LABELS
+  // =========================================================================
+  const labelsLayer = document.getElementById('labels-layer');
+  const labelDefs = [
+    { text: 'Rear Support Mounts (2 Only)', getPos: () => new THREE.Vector3(-POST_X, 6.25, Z_GANTRY) },
+    { text: 'X-Axis Rack & Pinion (No Sensor)', getPos: () => new THREE.Vector3(xCarriage.position.x, GANTRY_Y + 1.55, Z_GANTRY) },
+    { text: 'Smaller Y-Axis Rack (To & Fro)', getPos: () => new THREE.Vector3(xCarriage.position.x, GANTRY_Y - 1.1, Z_GANTRY + yRackGroup.position.z + 2.2) },
+    { text: 'Single Ultrasonic Sensor', getPos: () => new THREE.Vector3(xCarriage.position.x, GANTRY_Y - 1.25, Z_GANTRY + yRackGroup.position.z + SENSOR_TIP_LOCAL_Z + 0.5) },
+    { text: 'Stationary Forward Brown Acrylic Base', getPos: () => new THREE.Vector3(-4.4, BED_TOP + 0.15, Z_BED + 3.4) },
+    { text: 'Dual-Rack Auto-Align Plates', getPos: () => new THREE.Vector3(rightAlignAsm.position.x + 0.25, BED_TOP + 0.75, Z_BED + 1.6) },
+  ];
+  const labelEls = labelDefs.map(def => {
+    const el = document.createElement('div');
+    el.className = 'label-3d';
+    el.textContent = def.text;
+    labelsLayer.appendChild(el);
+    return { el, getPos: def.getPos };
+  });
+
+  // =========================================================================
+  // 9. SIMULATION STATE & PHYSICS (ALIGNING + NON-SIMULTANEOUS X -> Y SCAN)
+  // =========================================================================
+  const SHEET_H_MM = 130; // fixed depth 130 mm (5.2 units)
+  const WARP_U_MM = 32;
+  const WARP_V_MM = 18;
+  const DEG = Math.PI / 180;
+
+  const params = {
+    thickness: 3.0,
+    initSkew: 7.0,
+    warp: 0.08,
+    width: 180,
+    speed: 1.5,
+    useAlign: true,
+    sensorNoise: 0.07,
+    showLabels: true
+  };
+
+  const state = {
+    running: true,
+    manualMode: false,
+    // Carriage positions in mm relative to bed center (0, 0)
+    // Bed X range: [-140, +140], Bed Y range: [-85, +85] (Z_BED + y_mm * SCALE)
+    xMm: -120,
+    yMm: -72,
+    // Sheet state in mm relative to bed center
+    cxMm: 14,
+    cyMm: 4,
+    skewDeg: 7.0,
+    gapMm: 270,
+    alignAngle: 0,
+    // Inspection data
+    refDist: 50.0,
+    liveDist: 50.0,
+    samples: [], // { xMm, yMm, thick }
+    trace: [],
+    stepIdx: 0,
+    phase: 'INIT',
+    statusText: 'Starting...',
+    axisLock: { x: 'locked', y: 'locked', align: 'locked', us: 'ready' },
+    verdict: null // { type: 'pass'|'reject'|'warn', text: string }
+  };
+
+  // Exact alignment extent formula from reference simulator:
+  // ext(a) = (W/2)*cos(a) + (H/2)*sin(|a|)
+  function sheetHalfExtentX(angleDeg) {
+    const a = Math.abs(angleDeg) * DEG;
+    return (params.width / 2) * Math.cos(a) + (SHEET_H_MM / 2) * Math.sin(a);
+  }
+
+  function applyAlignmentPhysics() {
+    const halfGap = state.gapMm / 2;
+    if (sheetHalfExtentX(state.skewDeg) > halfGap) {
+      let lo = 0, hi = Math.abs(state.skewDeg);
+      for (let i = 0; i < 28; i++) {
+        const m = (lo + hi) / 2;
+        if (sheetHalfExtentX(m) > halfGap) hi = m;
+        else lo = m;
+      }
+      state.skewDeg = Math.sign(state.skewDeg) * lo;
+      state.cxMm *= 0.85;
+    }
+    const ext = sheetHalfExtentX(state.skewDeg);
+    const maxOffset = Math.max(0, halfGap - ext);
+    state.cxMm = Math.min(Math.max(state.cxMm, -maxOffset), maxOffset);
+  }
+
+  // Exact sheet surface height (mm) at bed coordinate (pxMm, pyMm)
+  function surfaceHeightMm(pxMm, pyMm) {
+    const a = state.skewDeg * DEG;
+    const dx = pxMm - state.cxMm;
+    const dy = pyMm - state.cyMm;
+    const u = dx * Math.cos(a) + dy * Math.sin(a);
+    const v = dy * Math.cos(a) - dx * Math.sin(a);
+    if (Math.abs(u) <= params.width / 2 && Math.abs(v) <= SHEET_H_MM / 2) {
+      const bump = params.warp * Math.exp(-((u - WARP_U_MM) ** 2 + (v - WARP_V_MM) ** 2) / 900);
+      return params.thickness + bump;
+    }
+    return 0;
+  }
+
+  function pingSensor() {
+    const h = surfaceHeightMm(state.xMm, state.yMm);
+    const noise = (Math.random() * 2 - 1) * params.sensorNoise;
+    return 50.0 - h + noise;
+  }
+
+  // Generator-based STRICT NON-SIMULTANEOUS Sequence Controller
+  let seqGen = null;
+  let stepDt = 0;
+
+  function* waitSec(sec) {
+    for (let t = 0; t < sec; t += stepDt) yield;
+  }
+
+  // Moves X FIRST -> locks X & calculates -> THEN moves Y! Never simultaneous.
+  function* moveNonSimultaneous(targetX, targetY, labelPrefix) {
+    // 1. Move X-Axis ONLY (Y strictly locked)
+    if (Math.abs(targetX - state.xMm) > 0.2) {
+      state.phase = 'MOVE_X';
+      state.statusText = `${labelPrefix}: X-Axis moving to ${targetX.toFixed(0)} mm (Y-Axis LOCKED)`;
+      state.axisLock = { x: 'active', y: 'locked', align: 'locked', us: 'ready' };
+      while (Math.abs(targetX - state.xMm) > 0.25) {
+        const step = Math.sign(targetX - state.xMm) * Math.min(Math.abs(targetX - state.xMm), 95 * stepDt);
+        state.xMm += step;
+        yield;
+      }
+      state.xMm = targetX;
+
+      // 2. X-Axis Calculation & Lock Settling Pause
+      state.phase = 'CALC_X';
+      state.statusText = `${labelPrefix}: X-Axis calculating & locking before Y moves...`;
+      state.axisLock = { x: 'calc', y: 'locked', align: 'locked', us: 'ready' };
+      yield* waitSec(0.38);
+    }
+
+    // 3. Move Y-Axis ONLY (X strictly locked)
+    if (Math.abs(targetY - state.yMm) > 0.2) {
+      state.phase = 'MOVE_Y';
+      state.statusText = `${labelPrefix}: Y-Axis sliding to ${targetY.toFixed(0)} mm (X-Axis LOCKED)`;
+      state.axisLock = { x: 'locked', y: 'active', align: 'locked', us: 'ready' };
+      while (Math.abs(targetY - state.yMm) > 0.25) {
+        const step = Math.sign(targetY - state.yMm) * Math.min(Math.abs(targetY - state.yMm), 88 * stepDt);
+        state.yMm += step;
+        yield;
+      }
+      state.yMm = targetY;
+    }
+
+    state.axisLock = { x: 'locked', y: 'locked', align: 'locked', us: 'ready' };
+  }
+
+  function* inspectionSequence() {
+    state.samples = [];
+    state.stepIdx = 0;
+    state.verdict = null;
+    updateVerdictUI();
+
+    // Phase 1: Bare-bed reference measurement at rear-left corner of forward acrylic sheet
+    yield* moveNonSimultaneous(-120, -72, 'Bare-Bed Calibration');
+    state.phase = 'SAMPLE_REF';
+    state.statusText = 'Sampling bare brown acrylic bed reference distance...';
+    state.axisLock = { x: 'locked', y: 'locked', align: 'locked', us: 'active' };
+    yield* waitSec(0.55);
+    state.refDist = pingSensor();
+    state.liveDist = state.refDist;
+
+    // Phase 2: Automatic Dual-Rack Sheet Alignment on stationary base
+    if (params.useAlign) {
+      state.phase = 'ALIGN_CLOSE';
+      state.statusText = 'Auto-Align: 1 central pinion driving 2 opposing racks to center sheet...';
+      state.axisLock = { x: 'locked', y: 'locked', align: 'active', us: 'ready' };
+      while (state.gapMm > params.width + 0.4) {
+        state.gapMm = Math.max(params.width, state.gapMm - 55 * stepDt);
+        applyAlignmentPhysics();
+        yield;
+      }
+      state.gapMm = params.width;
+      applyAlignmentPhysics();
+      yield* waitSec(0.55);
+
+      // Slight mechanical relaxation (realistic micro-clearance)
+      state.skewDeg += (Math.random() - 0.5) * 0.16;
+      state.phase = 'ALIGN_OPEN';
+      state.statusText = 'Auto-Align: Reversing motor to retract alignment sticks clear...';
+      while (state.gapMm < 270) {
+        state.gapMm = Math.min(270, state.gapMm + 75 * stepDt);
+        yield;
+      }
+      state.gapMm = 270;
+      state.axisLock = { x: 'locked', y: 'locked', align: 'locked', us: 'ready' };
+      yield* waitSec(0.25);
+    }
+
+    // Phase 3: 5-Point Ultrasonic Surface Inspection (strictly X -> Calculate -> Y -> Ping)
+    const scanPts = [
+      { x: 0,   y: 0,   name: 'Point 1/5 (Center)' },
+      { x: -48, y: -32, name: 'Point 2/5 (Rear-Left)' },
+      { x:  48, y: -32, name: 'Point 3/5 (Rear-Right)' },
+      { x:  48, y:  32, name: 'Point 4/5 (Front-Right)' },
+      { x: -48, y:  32, name: 'Point 5/5 (Front-Left)' },
+    ];
+
+    for (let i = 0; i < scanPts.length; i++) {
+      const pt = scanPts[i];
+      state.stepIdx = i + 1;
+      yield* moveNonSimultaneous(pt.x, pt.y, pt.name);
+
+      state.phase = 'SAMPLE_US';
+      state.statusText = `${pt.name}: Firing single ultrasonic sensor pulse...`;
+      state.axisLock = { x: 'locked', y: 'locked', align: 'locked', us: 'active' };
+      yield* waitSec(0.5);
+
+      const d = pingSensor();
+      state.liveDist = d;
+      const measuredThick = Math.max(0, state.refDist - d);
+      state.samples.push({ xMm: pt.x, yMm: pt.y, thick: measuredThick });
+    }
+
+    // Phase 4: Evaluate PASS / REJECT Verdict
+    const vals = state.samples.map(s => s.thick);
+    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const variation = Math.max(...vals) - Math.min(...vals);
+
+    if (params.sensorNoise > 1.0) {
+      state.verdict = {
+        type: 'warn',
+        text: `UNRELIABLE SENSOR: HC-SR04 (±3 mm) noise exceeds tolerance. Avg ${avg.toFixed(2)} mm, spread ${variation.toFixed(2)} mm. Switch to Industrial Analog sensor.`
+      };
+    } else if (variation <= 0.20) {
+      state.verdict = {
+        type: 'pass',
+        text: `PASS: Sheet aligned (${state.skewDeg.toFixed(2)}° residual skew). Avg thickness ${avg.toFixed(2)} mm, variation ${variation.toFixed(2)} mm (≤ 0.20 mm limit).`
+      };
+    } else {
+      state.verdict = {
+        type: 'reject',
+        text: `REJECT: Surface unevenness detected! Variation ${variation.toFixed(2)} mm exceeds 0.20 mm tolerance (Avg ${avg.toFixed(2)} mm).`
+      };
+    }
+    updateVerdictUI();
+
+    state.phase = 'DONE';
+    state.statusText = 'Inspection cycle complete. Returning to home standby...';
+    state.axisLock = { x: 'locked', y: 'locked', align: 'locked', us: 'ready' };
+    yield* waitSec(2.8);
+
+    // Loop automatically
+    resetSimulation(false);
+  }
+
+  function resetSimulation(keepPaused = false) {
+    state.xMm = -120;
+    state.yMm = -72;
+    state.cxMm = (Math.random() > 0.5 ? 1 : -1) * 14;
+    state.cyMm = 4;
+    state.skewDeg = params.initSkew;
+    state.gapMm = 270;
+    state.samples = [];
+    state.trace = [];
+    state.stepIdx = 0;
+    state.verdict = null;
+    state.manualMode = false;
+    if (!keepPaused) state.running = true;
+    seqGen = inspectionSequence();
+    seqGen.next();
+    syncControlLabels();
+    updateVerdictUI();
+  }
+
+  // =========================================================================
+  // 10. SYNC 3D SCENE TRANSFORMS
+  // =========================================================================
+  function sync3D(timeSec) {
+    // 1. X-Axis Carriage & Pinion
+    const xUnits = state.xMm * SCALE;
+    xCarriage.position.x = xUnits;
+    xPinion.rotation.z = -xUnits / 0.46;
+
+    // 2. Y-Axis Smaller Rack (To & Fro along Z) & Y Pinion
+    const yUnits = state.yMm * SCALE;
+    yRackGroup.position.z = yUnits;
+    yPinion.rotation.x = yUnits / 0.32;
+
+    // 3. Axis Status LEDs
+    xLed.material = state.axisLock.x === 'active' ? matLedGreen : (state.axisLock.x === 'calc' ? matLedAmber : matLedRed);
+    yLed.material = state.axisLock.y === 'active' ? matLedGreen : matLedRed;
+    alignLed.material = state.axisLock.align === 'active' ? matLedGreen : matLedOff;
+
+    // 4. Forward Stationary Bed: Alignment Plates & Dual Racks + Central Pinion
+    const halfGapUnits = (state.gapMm / 2) * SCALE;
+    leftAlignAsm.position.x = -halfGapUnits;
+    rightAlignAsm.position.x = halfGapUnits;
+    const travelUnits = ((270 - state.gapMm) / 2) * SCALE;
+    alignPinion.rotation.y = travelUnits / 0.54;
+
+    // 5. Metal Sheet Specimen (dimensions, position, skew, warp ring)
+    const sheetWUnits = params.width * SCALE;
+    const sheetDUnits = SHEET_H_MM * SCALE;
+    const sheetHUnits = Math.max(0.08, params.thickness * 0.055);
+    sheetMesh.scale.set(sheetWUnits, sheetHUnits, sheetDUnits);
+    sheetGroup.position.set(state.cxMm * SCALE, BED_TOP + sheetHUnits / 2, state.cyMm * SCALE);
+    sheetGroup.rotation.y = -state.skewDeg * DEG;
+
+    warpRing.visible = params.warp > 0.01;
+    warpRing.position.set(WARP_U_MM * SCALE, sheetHUnits / 2 + 0.008, WARP_V_MM * SCALE);
+    const ringScale = 0.7 + params.warp * 1.4;
+    warpRing.scale.set(ringScale, ringScale, 1);
+
+    // 6. Single Ultrasonic Sensor Beam & Target Spot
+    const surfH = surfaceHeightMm(state.xMm, state.yMm);
+    const surfaceWorldY = BED_TOP + (surfH > 0 ? Math.max(0.08, surfH * 0.055) : 0);
+    const sensorWorldY = GANTRY_Y - 1.25 - 0.14 - 0.28;
+    const beamLen = Math.max(0.4, sensorWorldY - surfaceWorldY);
+
+    beamCone.scale.set(1, beamLen, 1);
+    beamCone.position.y = -0.28 - beamLen / 2;
+
+    const pulseActive = state.axisLock.us === 'active';
+    beamMat.opacity = pulseActive ? 0.36 + 0.12 * Math.sin(timeSec * 16) : 0.17;
+    const frac = (timeSec * (pulseActive ? 2.4 : 1.1)) % 1;
+    pulseRing.position.y = -0.28 - frac * beamLen;
+    const pScale = 0.35 + frac * 1.6;
+    pulseRing.scale.set(pScale, pScale, 1);
+    pulseRing.material.opacity = (1 - frac) * (pulseActive ? 0.9 : 0.45);
+
+    targetDot.position.set(xUnits, surfaceWorldY + 0.012, Z_BED + yUnits);
+    const dotScale = pulseActive ? 1.15 + 0.25 * Math.sin(timeSec * 18) : 0.85;
+    targetDot.scale.set(dotScale, dotScale, 1);
+  }
+
+  // =========================================================================
+  // 11. PROJECT 3D LABELS TO SCREEN
+  // =========================================================================
+  const tmpV = new THREE.Vector3();
+  function updateLabels() {
+    labelsLayer.style.display = params.showLabels ? 'block' : 'none';
+    if (!params.showLabels) return;
+    const w = wrap.clientWidth, h = wrap.clientHeight;
+    for (const item of labelEls) {
+      tmpV.copy(item.getPos()).project(camera);
+      if (tmpV.z > 1) {
+        item.el.style.display = 'none';
+      } else {
+        item.el.style.display = 'block';
+        item.el.style.left = ((tmpV.x * 0.5 + 0.5) * w) + 'px';
+        item.el.style.top = ((-tmpV.y * 0.5 + 0.5) * h) + 'px';
+      }
+    }
+  }
+
+  // =========================================================================
+  // 12. SYNCHRONIZED 2D TELEMETRY CANVASES
+  // =========================================================================
+  const ctxHeat  = document.getElementById('canvas-heatmap').getContext('2d');
+  const ctxMech  = document.getElementById('canvas-mech').getContext('2d');
+  const ctxTrace = document.getElementById('canvas-trace').getContext('2d');
+
+  function draw2DHeatmap() {
+    const c = ctxHeat, W = 320, H = 190;
+    c.clearRect(0, 0, W, H);
+    const sx = x => W / 2 + x * 0.96;
+    const sy = y => H / 2 + y * 0.96;
+
+    // Stationary brown acrylic bed outline
+    c.fillStyle = 'rgba(184, 112, 32, 0.20)';
+    c.strokeStyle = 'rgba(227, 155, 56, 0.65)';
+    c.lineWidth = 1.5;
+    c.fillRect(sx(-142), sy(-85), 284 * 0.96, 170 * 0.96);
+    c.strokeRect(sx(-142), sy(-85), 284 * 0.96, 170 * 0.96);
+
+    // Alignment sticks
+    c.fillStyle = '#64748b';
+    const lx = sx(-state.gapMm / 2) - 5;
+    const rx = sx(state.gapMm / 2);
+    c.fillRect(lx, sy(-68), 5, 136 * 0.96);
+    c.fillRect(rx, sy(-68), 5, 136 * 0.96);
+
+    // Metal sheet (with live skew)
+    c.save();
+    c.translate(sx(state.cxMm), sy(state.cyMm));
+    c.rotate(state.skewDeg * DEG);
+    c.fillStyle = 'rgba(148, 163, 184, 0.34)';
+    c.strokeStyle = '#cbd5e1';
+    c.lineWidth = 1.4;
+    const sw = params.width * 0.96, sh = SHEET_H_MM * 0.96;
+    c.fillRect(-sw / 2, -sh / 2, sw, sh);
+    c.strokeRect(-sw / 2, -sh / 2, sw, sh);
+
+    // Warp bump zone
+    if (params.warp > 0.01) {
+      const grad = c.createRadialGradient(WARP_U_MM * 0.96, WARP_V_MM * 0.96, 2, WARP_U_MM * 0.96, WARP_V_MM * 0.96, 24);
+      grad.addColorStop(0, 'rgba(232, 121, 150, 0.65)');
+      grad.addColorStop(1, 'rgba(232, 121, 150, 0)');
+      c.fillStyle = grad;
+      c.beginPath();
+      c.arc(WARP_U_MM * 0.96, WARP_V_MM * 0.96, 24, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+
+    // Sampled points & connecting scan path
+    if (state.samples.length > 0) {
+      c.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      c.lineWidth = 1.2;
+      c.beginPath();
+      state.samples.forEach((pt, idx) => {
+        if (idx === 0) c.moveTo(sx(pt.xMm), sy(pt.yMm));
+        else c.lineTo(sx(pt.xMm), sy(pt.yMm));
+      });
+      c.stroke();
+
+      state.samples.forEach(pt => {
+        const diff = Math.abs(pt.thick - params.thickness);
+        c.fillStyle = diff > 0.15 ? '#f59e0b' : '#22c55e';
+        c.beginPath();
+        c.arc(sx(pt.xMm), sy(pt.yMm), 5, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#f8fafc';
+        c.font = '600 9.5px Segoe UI, sans-serif';
+        c.fillText(pt.thick.toFixed(2), sx(pt.xMm) + 7, sy(pt.yMm) + 3);
+      });
+    }
+
+    // Live sensor crosshair
+    const cx = sx(state.xMm), cy = sy(state.yMm);
+    c.strokeStyle = '#38bdf8';
+    c.lineWidth = 1.2;
+    c.beginPath();
+    c.moveTo(cx - 8, cy); c.lineTo(cx + 8, cy);
+    c.moveTo(cx, cy - 8); c.lineTo(cx, cy + 8);
+    c.stroke();
+    c.beginPath();
+    c.arc(cx, cy, 4, 0, Math.PI * 2);
+    c.stroke();
+
+    c.fillStyle = '#94a3b8';
+    c.font = '600 10px Segoe UI, sans-serif';
+    c.fillText('REAR (GANTRY SIDE)', 8, 12);
+    c.fillText('FRONT (SHIFTED BED)', 8, H - 6);
+  }
+
+  function draw2DAlignMech() {
+    const c = ctxMech, W = 320, H = 145;
+    c.clearRect(0, 0, W, H);
+    const travel = (270 - state.gapMm) / 2 * 0.92;
+    const angle = travel / 18;
+
+    // Top rack (drives Left Plate rightward)
+    const lx = 26 + travel;
+    c.fillStyle = '#5c85a6';
+    c.fillRect(lx, 44, 155, 10);
+    for (let x = lx + 4; x < lx + 150; x += 10) c.fillRect(x, 54, 5, 5);
+    c.fillStyle = '#38bdf8';
+    c.fillRect(lx - 4, 16, 8, 110);
+
+    // Bottom rack (drives Right Plate leftward)
+    const rx = 294 - travel;
+    c.fillStyle = '#5c85a6';
+    c.fillRect(rx - 155, 90, 155, 10);
+    for (let x = rx - 151; x < rx - 4; x += 10) c.fillRect(x, 85, 5, 5);
+    c.fillStyle = '#38bdf8';
+    c.fillRect(rx - 4, 16, 8, 110);
+
+    // Central single motorized pinion
+    c.save();
+    c.translate(W / 2, 72);
+    c.rotate(angle);
+    c.fillStyle = '#e67e22';
+    for (let i = 0; i < 12; i++) {
+      c.rotate(Math.PI / 6);
+      c.fillRect(-2.5, -19, 5, 6);
+    }
+    c.beginPath(); c.arc(0, 0, 14, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#0b1220';
+    c.fillRect(-1.5, -11, 3, 11);
+    c.beginPath(); c.arc(0, 0, 4, 0, Math.PI * 2); c.fill();
+    c.restore();
+
+    c.fillStyle = '#94a3b8';
+    c.font = '600 10px Segoe UI, sans-serif';
+    c.fillText('1 Pinion → 2 Opposing Racks → Equal Plate Travel', 10, 138);
+  }
+
+  function draw2DTrace() {
+    const c = ctxTrace, W = 320, H = 105;
+    c.clearRect(0, 0, W, H);
+    // Reference grid lines
+    c.strokeStyle = 'rgba(100,116,139,0.22)';
+    c.lineWidth = 1;
+    for (let mm = 0; mm <= 5; mm++) {
+      const y = H - 16 - mm * 15;
+      c.beginPath(); c.moveTo(28, y); c.lineTo(W - 8, y); c.stroke();
+      c.fillStyle = '#64748b';
+      c.font = '10px Segoe UI, sans-serif';
+      c.fillText(mm + 'mm', 2, y + 3);
+    }
+
+    if (state.trace.length > 1) {
+      c.strokeStyle = '#38bdf8';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      state.trace.forEach((val, i) => {
+        const x = 30 + (i / 140) * (W - 40);
+        const clamped = Math.max(-0.5, Math.min(5.5, val));
+        const y = H - 16 - clamped * 15;
+        if (i === 0) c.moveTo(x, y);
+        else c.lineTo(x, y);
+      });
+      c.stroke();
+    }
+  }
+
+  // =========================================================================
+  // 13. UI SYNC & EVENT LISTENERS
+  // =========================================================================
+  const elStatusText = document.getElementById('status-text');
+  const elStatusDot  = document.getElementById('status-dot');
+  const elChipX      = document.getElementById('chip-x');
+  const elChipY      = document.getElementById('chip-y');
+  const elChipAlign  = document.getElementById('chip-align');
+  const elChipUS     = document.getElementById('chip-us');
+  const elVerdict    = document.getElementById('verdict-box');
+  const elBtnPlay    = document.getElementById('btn-play');
+
+  function setChip(el, mode, text) {
+    el.className = 'lock-chip ' + mode;
+    el.innerHTML = `<span class="led"></span>${text}`;
+  }
+
+  function updateVerdictUI() {
+    if (!state.verdict) {
+      elVerdict.className = 'verdict-box';
+      elVerdict.textContent = 'Running automated sheet alignment & 5-point ultrasonic thickness inspection...';
+      return;
+    }
+    elVerdict.className = 'verdict-box ' + state.verdict.type;
+    elVerdict.textContent = state.verdict.text;
+  }
+
+  function updateHUD() {
+    elStatusText.textContent = state.statusText;
+    elStatusDot.className = 'dot ' + (state.verdict ? (state.verdict.type === 'pass' ? 'ok' : state.verdict.type === 'reject' ? 'bad' : 'warn') : '');
+
+    setChip(elChipX, state.axisLock.x, 'X-Axis: ' + (state.axisLock.x === 'active' ? 'MOVING' : state.axisLock.x === 'calc' ? 'CALCULATING' : 'LOCKED'));
+    setChip(elChipY, state.axisLock.y, 'Y-Axis: ' + (state.axisLock.y === 'active' ? 'MOVING' : 'LOCKED'));
+    setChip(elChipAlign, state.axisLock.align, 'Align Mech: ' + (state.axisLock.align === 'active' ? 'RUNNING' : 'IDLE'));
+    setChip(elChipUS, state.axisLock.us === 'active' ? 'active' : '', 'Ultrasonic: ' + (state.axisLock.us === 'active' ? 'SAMPLING' : 'READY'));
+
+    document.getElementById('step-counter').textContent = `Point ${state.stepIdx}/5`;
+    document.getElementById('val-skew').textContent = state.skewDeg.toFixed(2) + '°';
+    document.getElementById('val-dist').textContent = `${state.refDist.toFixed(1)} / ${state.liveDist.toFixed(1)} mm`;
+    document.getElementById('val-x').textContent = state.xMm.toFixed(1) + ' mm';
+    document.getElementById('val-y').textContent = state.yMm.toFixed(1) + ' mm';
+    document.getElementById('val-gap').textContent = state.gapMm.toFixed(0) + ' mm';
+
+    if (state.samples.length > 0) {
+      const vals = state.samples.map(s => s.thick);
+      const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const spread = Math.max(...vals) - Math.min(...vals);
+      document.getElementById('val-thick').textContent = avg.toFixed(2) + ' mm';
+      const elVar = document.getElementById('val-var');
+      elVar.textContent = spread.toFixed(2) + ' mm';
+      elVar.className = spread <= 0.20 ? 'ok' : 'bad';
+    } else {
+      document.getElementById('val-thick').textContent = '–';
+      const elVar = document.getElementById('val-var');
+      elVar.textContent = '–';
+      elVar.className = '';
+    }
+
+    if (!state.manualMode) {
+      document.getElementById('jog-x').value = Math.round(state.xMm);
+      document.getElementById('jog-y').value = Math.round(state.yMm);
+      document.getElementById('jog-gap').value = Math.round(state.gapMm);
+      document.getElementById('lbl-jog-x').textContent = Math.round(state.xMm) + ' mm';
+      document.getElementById('lbl-jog-y').textContent = Math.round(state.yMm) + ' mm';
+      document.getElementById('lbl-jog-gap').textContent = Math.round(state.gapMm) + ' mm';
+    }
+  }
+
+  function syncControlLabels() {
+    document.getElementById('lbl-thick').textContent = params.thickness.toFixed(1) + ' mm';
+    document.getElementById('lbl-skew').textContent = params.initSkew.toFixed(1) + '°';
+    document.getElementById('lbl-warp').textContent = params.warp.toFixed(2) + ' mm';
+    document.getElementById('lbl-width').textContent = params.width + ' mm';
+    document.getElementById('lbl-speed').textContent = params.speed.toFixed(2) + '×';
+    elBtnPlay.textContent = state.running ? 'Pause Auto-Scan' : 'Resume Auto-Scan';
+  }
+
+  // Buttons
+  elBtnPlay.addEventListener('click', () => {
+    state.running = !state.running;
+    if (state.running) state.manualMode = false;
+    syncControlLabels();
+  });
+
+  document.getElementById('btn-restart').addEventListener('click', () => resetSimulation(false));
+
+  document.getElementById('btn-toggle-sidebar').addEventListener('click', e => {
+    const sb = document.getElementById('sidebar');
+    sb.classList.toggle('collapsed');
+    e.target.textContent = sb.classList.contains('collapsed') ? 'Show Panel' : 'Hide Panel';
+    onResize();
+  });
+
+  // Camera Presets
+  const presets = {
+    iso:    [16.8, 1.04, -0.58, 0.0, 1.4, 0.3],
+    top:    [19.5, 0.09,  0.00, 0.0, 0.8, 0.3],
+    side:   [17.0, 1.38,  1.57, 0.0, 2.3, 0.4],
+    align:  [ 9.6, 0.86, -0.35, 0.0, 0.8, Z_BED],
+    sensor: [ 7.5, 1.18, -0.78, 0.0, 3.0, Z_BED - 0.8]
+  };
+  document.querySelectorAll('.cam-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.cam-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const p = presets[btn.dataset.cam];
+      if (btn.dataset.cam === 'sensor') {
+        orbit.flyTo(7.2, 1.15, -0.68, xCarriage.position.x, 3.1, Z_BED + yRackGroup.position.z);
+      } else {
+        orbit.flyTo(...p);
+      }
+    });
+  });
+
+  // Parameter inputs
+  document.getElementById('sel-sensor').addEventListener('change', e => {
+    params.sensorNoise = parseFloat(e.target.value);
+    resetSimulation(!state.running);
+  });
+  document.getElementById('chk-align').addEventListener('change', e => {
+    params.useAlign = e.target.checked;
+    resetSimulation(!state.running);
+  });
+  document.getElementById('chk-labels').addEventListener('change', e => {
+    params.showLabels = e.target.checked;
+  });
+
+  const bindRange = (id, key, restarts) => {
+    document.getElementById(id).addEventListener('input', e => {
+      params[key] = parseFloat(e.target.value);
+      syncControlLabels();
+      if (restarts) resetSimulation(!state.running);
+    });
+  };
+  bindRange('rng-thick', 'thickness', true);
+  bindRange('rng-skew',  'initSkew',  true);
+  bindRange('rng-warp',  'warp',      true);
+  bindRange('rng-width', 'width',     true);
+  bindRange('rng-speed', 'speed',     false);
+
+  // Manual Jog Sliders (strictly single-axis active feedback)
+  document.getElementById('jog-x').addEventListener('input', e => {
+    state.running = false;
+    state.manualMode = true;
+    state.xMm = parseFloat(e.target.value);
+    state.axisLock = { x: 'active', y: 'locked', align: 'locked', us: 'ready' };
+    state.statusText = `Manual Jog: X-Axis at ${state.xMm.toFixed(0)} mm (Y-Axis LOCKED)`;
+    document.getElementById('lbl-jog-x').textContent = state.xMm.toFixed(0) + ' mm';
+    state.liveDist = pingSensor();
+    syncControlLabels();
+  });
+
+  document.getElementById('jog-y').addEventListener('input', e => {
+    state.running = false;
+    state.manualMode = true;
+    state.yMm = parseFloat(e.target.value);
+    state.axisLock = { x: 'locked', y: 'active', align: 'locked', us: 'ready' };
+    state.statusText = `Manual Jog: Y-Axis at ${state.yMm.toFixed(0)} mm (X-Axis LOCKED)`;
+    document.getElementById('lbl-jog-y').textContent = state.yMm.toFixed(0) + ' mm';
+    state.liveDist = pingSensor();
+    syncControlLabels();
+  });
+
+  document.getElementById('jog-gap').addEventListener('input', e => {
+    state.running = false;
+    state.manualMode = true;
+    state.gapMm = parseFloat(e.target.value);
+    applyAlignmentPhysics();
+    state.axisLock = { x: 'locked', y: 'locked', align: 'active', us: 'ready' };
+    state.statusText = `Manual Alignment: Plate gap ${state.gapMm.toFixed(0)} mm`;
+    document.getElementById('lbl-jog-gap').textContent = state.gapMm.toFixed(0) + ' mm';
+    syncControlLabels();
+  });
+
+  // Resize handler
+  function onResize() {
+    const w = wrap.clientWidth, h = wrap.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  }
+  window.addEventListener('resize', onResize);
+  onResize();
+
+  // =========================================================================
+  // 14. MAIN ANIMATION LOOP
+  // =========================================================================
+  resetSimulation(false);
+  let lastTime = performance.now();
+  let traceAccum = 0;
+
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const rawDt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+
+    if (state.running && seqGen) {
+      stepDt = rawDt * params.speed;
+      seqGen.next();
+    }
+
+    traceAccum += rawDt;
+    if (traceAccum > 0.08) {
+      traceAccum = 0;
+      state.liveDist = pingSensor();
+      state.trace.push(state.refDist - state.liveDist);
+      if (state.trace.length > 140) state.trace.shift();
+    }
+
+    orbit.update(rawDt);
+    sync3D(now / 1000);
+    renderer.render(scene, camera);
+    updateLabels();
+    updateHUD();
+    draw2DHeatmap();
+    draw2DAlignMech();
+    draw2DTrace();
+  }
+  requestAnimationFrame(animate);
+}
+
+if (typeof THREE !== 'undefined') {
+  initApp();
+} else {
+  window.addEventListener('load', initApp);
+}
+</script>
+</body>
+</html>
